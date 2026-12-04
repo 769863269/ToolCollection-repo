@@ -8,7 +8,7 @@
     {
       "id": "ToolCollection",
       "name": "实用功能",
-      "version": "2.4.12",
+      "version": "2.4.13",
       "description": "好用的功能都会放进来",
       "author": "@Norden9527",
       "icon": "PhoebeX/2",
@@ -20,9 +20,9 @@
       "app_version": ">=12.5.1",
       "sdk_version": ">=1.4.0",
       "file": "plugins/ToolCollection/ToolCollection.plugin",
-      "sha256": "e7d866bed04dca26538bdb12cc69d7d59048dd4b6f7eb8b9e72067ae30078679",
-      "size": 316662,
-      "updated_at": "2026-12-04T08:17:48Z"
+      "sha256": "d82d9d1bb21b9329a8152e529d509d518fdafa2ed3f6f8979ec9c89452a3bff9",
+      "size": 317855,
+      "updated_at": "2026-12-04T08:23:27Z"
     }
   ]
 }

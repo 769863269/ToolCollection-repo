@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.4.12'
+__version__ = '2.4.13'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -4259,12 +4259,13 @@ class ScrollToMediaPlugin(BasePlugin):
                         st0['native'] = True
                     self._fp_paint_icons(alert, st0)
                     if nq or native:
-                        rowv = st0.get('row')
-                        if rowv is not None:
-                            try:
-                                rowv.setVisibility(8)
-                            except Exception:
-                                pass
+                        for bk in ('bx_cap', 'bx_nq', 'bx_sil'):
+                            bx = st0.get(bk)
+                            if bx is not None:
+                                try:
+                                    bx.setVisibility(8)
+                                except Exception:
+                                    pass
             if shown:
                 if self._fp_show_dialog(alert):
                     return True
@@ -4652,7 +4653,7 @@ class ScrollToMediaPlugin(BasePlugin):
             sv = None
         if sv is not None:
             try:
-                sv.setHint('搜索群组 / 频道')
+                sv.setHint('搜索群组 / 频道（不显示来源）')
             except Exception:
                 self._crit('fp_nq_hint')
         if st is not None:
@@ -4667,8 +4668,28 @@ class ScrollToMediaPlugin(BasePlugin):
             if row is None:
                 frame = _field(alert, 'frameLayout')
                 row = self._fp_find(frame, 'fp_row') if frame is not None else None
-            if row is not None:
-                row.setVisibility(8)
+            for bk in ('bx_cap', 'bx_nq', 'bx_sil'):
+                bx = st.get(bk) if st is not None else None
+                if bx is not None:
+                    try:
+                        bx.setVisibility(8)
+                    except Exception:
+                        pass
+            if row is not None and st is not None and not st.get('nq_label'):
+                from android.widget import LinearLayout, TextView
+                from org.telegram.messenger import AndroidUtilities
+                tv = TextView(row.getContext())
+                tv.setText('不显示来源')
+                tv.setTextSize(2, 9.0)
+                tv.setTextColor(self._fp_panel_gray())
+                tv.setGravity(17)
+                try:
+                    tv.setSingleLine(True)
+                except Exception:
+                    pass
+                row.addView(tv, LinearLayout.LayoutParams(
+                    AndroidUtilities.dp(68.0), AndroidUtilities.dp(40.0)))
+                st['nq_label'] = tv
         except Exception:
             self._crit('fp_nq_row')
         try:
@@ -4734,6 +4755,9 @@ class ScrollToMediaPlugin(BasePlugin):
         bx_sil.setOnLongClickListener(_FpLongClick(lambda v: self._fp_tip('sil')))
         for bx in (bx_cap, bx_nq, bx_sil):
             row.addView(bx, LinearLayout.LayoutParams(dp(46.0), dp(40.0)))
+        st['bx_cap'] = bx_cap
+        st['bx_nq'] = bx_nq
+        st['bx_sil'] = bx_sil
         grav = int(jclass('android.view.Gravity').TOP) | int(jclass('android.view.Gravity').LEFT)
         try:
             frame.addView(row, LayoutHelper.createFrame(
@@ -4754,10 +4778,11 @@ class ScrollToMediaPlugin(BasePlugin):
         st['tv_sil'] = tv_sil
         self._fp_paint_icons(alert, st)
         if st.get('native') or st.get('nq') or bool(_field(alert, 'hideSendersName')):
-            try:
-                row.setVisibility(8)
-            except Exception:
-                pass
+            for bx in (bx_cap, bx_nq, bx_sil):
+                try:
+                    bx.setVisibility(8)
+                except Exception:
+                    pass
 
     def _fp_fold_hook(self):
         if getattr(self, '_fp_fold_hooked', False):
