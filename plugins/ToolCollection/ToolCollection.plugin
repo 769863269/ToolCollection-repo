@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.3.0'
+__version__ = '2.4.0'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -2866,10 +2866,12 @@ class ScrollToMediaPlugin(BasePlugin):
         if not self._fp_on():
             self._fp_uninstall()
             return
-        if getattr(self, '_fp_hooked', False):
+        if getattr(self, '_fp_hooked', False) and getattr(self, '_fp_sa_hooked', False):
             return
         self._fp_hooks = getattr(self, '_fp_hooks', [])
-        self._fp_menu_install()
+        if not getattr(self, '_fp_menu_hooked', False):
+            self._fp_menu_install()
+            self._fp_menu_hooked = True
         if _FP_FOLD_BASE_OK:
             try:
                 self._fp_fold_hook()
@@ -2908,7 +2910,8 @@ class ScrollToMediaPlugin(BasePlugin):
                     self._fp_hooks.append(h)
         except Exception:
             self._crit('fp_sa')
-        self._fp_hooked = bool(self._fp_hooks)
+        self._fp_hooked = True
+        self._fp_sa_hooked = bool(self._fp_hooks)
         if not self._fp_hooks:
             self._hook_warn('fp_hook', '转发增强：钩子安装失败')
 
@@ -2920,6 +2923,8 @@ class ScrollToMediaPlugin(BasePlugin):
                 pass
         self._fp_hooks = []
         self._fp_hooked = False
+        self._fp_sa_hooked = False
+        self._fp_menu_hooked = False
         self._fp_fold_hooked = False
         self._fp_states = {}
         self._fp_menu_chat = None
@@ -3888,7 +3893,7 @@ class ScrollToMediaPlugin(BasePlugin):
         v = st.get(k)
         if v is not None:
             try:
-                stale = (v.get('obj') != alert) or (time.time() - v.get('ts', 0.0) > 300.0)
+                stale = (v.get('obj') != alert)
             except Exception:
                 stale = True
             if stale:
@@ -4001,7 +4006,13 @@ class ScrollToMediaPlugin(BasePlugin):
                 fr.showDialog(alert)
             except Exception:
                 continue
-            return True
+            try:
+                vis = fr.getVisibleDialog()
+            except Exception:
+                vis = None
+            if vis is None or vis is alert:
+                return True
+            self._crit('fp_showdlg2')
         return False
 
     def _fp_open_sheet(self, chat, act, msgs, notify=True, nq=False, native=False):
@@ -4009,6 +4020,8 @@ class ScrollToMediaPlugin(BasePlugin):
             self._fp_chat_ref = chat
         except Exception:
             pass
+        if act is None:
+            act = self._fp_activity()
         alert = None
         is_channel = False
         err = ''
@@ -4117,6 +4130,15 @@ class ScrollToMediaPlugin(BasePlugin):
                 if self._fp_show_dialog(alert):
                     return True
                 self._crit('fp_showdlg')
+                try:
+                    self._fp_detach(alert)
+                except Exception:
+                    pass
+                try:
+                    alert.dismiss()
+                except Exception:
+                    pass
+                self._fp_ours_alert = None
         mo = None
         try:
             if msgs is not None and int(msgs.size()) > 0:
@@ -4149,9 +4171,12 @@ class ScrollToMediaPlugin(BasePlugin):
         if v is None:
             return
         try:
-            from android.os import VibrationEffect
-            v.vibrate(VibrationEffect.createOneShot(int(ms), VibrationEffect.DEFAULT_AMPLITUDE))
-            return
+            from android.os import Build
+            if int(Build.VERSION.SDK_INT) >= 26:
+                from android.os import VibrationEffect
+                v.vibrate(VibrationEffect.createOneShot(
+                    int(ms), VibrationEffect.DEFAULT_AMPLITUDE))
+                return
         except Exception:
             pass
         try:
@@ -4174,7 +4199,8 @@ class ScrollToMediaPlugin(BasePlugin):
             pass
 
     def _fp_done_tip(self, n=1):
-        self._fp_dbg_tip('done_tip n=%s' % str(n))
+        if self._fp_dbg():
+            self.log('[DBG] done_tip n=%s' % str(n))
         try:
             if not bool(self.get_setting('forward_done_tip', True)):
                 return
@@ -5090,14 +5116,7 @@ class ScrollToMediaPlugin(BasePlugin):
         if key is None:
             self._fp_toast('无法定位这条消息')
             return False
-        pend = getattr(self, '_fp_edits', None)
-        if pend is None:
-            pend = {}
-            self._fp_edits = pend
-        originals = getattr(self, '_fp_edit_originals', None)
-        if originals is None:
-            originals = {}
-            self._fp_edit_originals = originals
+        pend, originals = self._fp_pend_maps()
         try:
             owner = _field(mo, 'messageOwner')
             if owner is not None and key not in originals:
@@ -5106,10 +5125,6 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             pass
         pend[key] = str(txt or '')
-        try:
-            pass
-        except Exception:
-            pass
         if not quiet:
             if pend[key]:
                 self._fp_toast('已修改，发送时生效')
@@ -5138,11 +5153,7 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             act = None
         if act is None:
-            try:
-                from org.telegram.messenger import ApplicationLoader
-                act = ApplicationLoader.applicationContext
-            except Exception:
-                act = None
+            act = self._fp_activity()
         if act is None:
             self._fp_toast('无法打开编辑框')
             self._crit('fp_edit_ctx')
@@ -5180,8 +5191,6 @@ class ScrollToMediaPlugin(BasePlugin):
             if multi > 1:
                 b.setMessage('已选 %d 条，这里改的是第 1 条；其余可在面板里长按铅笔逐条改' % multi)
             b.setView(ed)
-            b.setNegativeButton('取消', None)
-            b.setPositiveButton('确定并发送', None)
             d = b.create()
 
             def on_ok(dlg, w):
@@ -5345,14 +5354,7 @@ class ScrollToMediaPlugin(BasePlugin):
             return
         if not edits:
             return
-        pend = getattr(self, '_fp_edits', None)
-        if pend is None:
-            pend = {}
-            self._fp_edits = pend
-        originals = getattr(self, '_fp_edit_originals', None)
-        if originals is None:
-            originals = {}
-            self._fp_edit_originals = originals
+        pend, originals = self._fp_pend_maps()
         for i in range(n):
             try:
                 mo = msgs.get(i)
@@ -5395,10 +5397,27 @@ class ScrollToMediaPlugin(BasePlugin):
         originals = getattr(self, '_fp_edit_originals', None)
         if not pend and not originals:
             return
+        n = 0
         try:
             msgs = _field(alert, 'sendingMessageObjects')
             n = int(msgs.size()) if msgs is not None else 0
         except Exception:
+            n = 0
+        if n <= 0:
+            if originals:
+                for _k in list(originals.keys()):
+                    saved = originals.get(_k)
+                    try:
+                        owner = saved[0] if saved else None
+                        if owner is not None:
+                            _set_field(owner, 'message', saved[1])
+                            _set_field(owner, 'entities', saved[2])
+                    except Exception:
+                        pass
+            if pend is not None:
+                pend.clear()
+            if originals is not None:
+                originals.clear()
             return
         for i in range(n):
             try:
@@ -5433,11 +5452,7 @@ class ScrollToMediaPlugin(BasePlugin):
             except Exception:
                 continue
         if act is None:
-            try:
-                from org.telegram.messenger import ApplicationLoader
-                act = ApplicationLoader.applicationContext
-            except Exception:
-                act = None
+            act = self._fp_activity()
         ok = False
         try:
             ok = bool(self._fp_open_sheet(chat, act, msgs, False))
@@ -5485,6 +5500,88 @@ class ScrollToMediaPlugin(BasePlugin):
                 note.setVisibility(0 if on else 4)
             except Exception:
                 pass
+
+    def _fp_dids(self, alert):
+        dlg = _field(alert, 'selectedDialogs')
+        if dlg is None:
+            return None
+        try:
+            n = int(dlg.size())
+        except Exception:
+            return None
+        out = []
+        for i in range(n):
+            try:
+                out.append(int(dlg.keyAt(i)))
+            except Exception:
+                continue
+        return out or None
+
+    def _fp_cap_of(self, mo):
+        p = self._fp_pending_text(mo)
+        if p is not None:
+            return p
+        try:
+            return str(_field(mo, 'caption') or '')
+        except Exception:
+            return ''
+
+    def _fp_pend_maps(self):
+        pend = getattr(self, '_fp_edits', None)
+        if pend is None:
+            pend = {}
+            self._fp_edits = pend
+        originals = getattr(self, '_fp_edit_originals', None)
+        if originals is None:
+            originals = {}
+            self._fp_edit_originals = originals
+        return pend, originals
+
+    def _fp_alive(self):
+        if getattr(self, '_unloaded', False):
+            return False
+        try:
+            return bool(self._fp_on())
+        except Exception:
+            return True
+
+    def _fp_activity(self):
+        for getter in (self._fp_activity_host, self._fp_activity_chat):
+            try:
+                a = getter()
+                if a is not None:
+                    return a
+            except Exception:
+                continue
+        return None
+
+    def _fp_activity_host(self):
+        fr = self._fp_host()
+        if fr is None:
+            return None
+        return fr.getParentActivity()
+
+    def _fp_activity_chat(self):
+        chat = getattr(self, '_fp_chat_ref', None)
+        if chat is None:
+            return None
+        return chat.getParentActivity()
+
+    def _fp_stage_gc(self, stage):
+        try:
+            fs = stage.listFiles()
+            if fs is None:
+                return
+            now = time.time() * 1000.0
+            for i in range(len(fs)):
+                f = fs[i]
+                try:
+                    if now - float(f.lastModified()) > 86400000.0:
+                        f.delete()
+                except Exception:
+                    continue
+        except Exception:
+            pass
 
     def _fp_paint_icons(self, alert, st):
         accent = self._fp_theme('key_dialogTextBlue2', -11740160)
@@ -5571,7 +5668,7 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             count = 0
         if count > 1:
-            takeover = False
+            takeover = bool(st.get('silent'))
             for i in range(count):
                 try:
                     mo = msgs.get(i)
@@ -5603,7 +5700,7 @@ class ScrollToMediaPlugin(BasePlugin):
         try:
             return self._fp_send_copy(alert, mo, text, with_sound)
         except Exception as e:
-            self._crit('fp_scopy')
+            self.log('[ERR] fp_scopy: %s' % str(e)[:120])
             return False
 
     def _fp_send_copy(self, alert, mo, text, with_sound):
@@ -5633,19 +5730,7 @@ class ScrollToMediaPlugin(BasePlugin):
             ents = None
         if ents is None:
             ents = self._fp_ents(mo, caption, acc)
-        dlg = _field(alert, 'selectedDialogs')
-        if dlg is None:
-            return False
-        try:
-            n = int(dlg.size())
-        except Exception:
-            return False
-        dids = []
-        for i in range(n):
-            try:
-                dids.append(int(dlg.keyAt(i)))
-            except Exception:
-                continue
+        dids = self._fp_dids(alert)
         if not dids:
             return False
         chat = getattr(self, '_fp_chat_ref', None)
@@ -5658,13 +5743,14 @@ class ScrollToMediaPlugin(BasePlugin):
         self._fp_dbg_tip('路径 copy kind=%s 直传=%d 相册=%d 目标=%d' % (
             str(kind), 1 if nf else 0, 1 if album is not None else 0, len(dids)))
         if album is not None:
-            st = self._fp_state(alert)
             if st is not None:
                 st['edit'] = False
-            self._fp_album_start(alert, album, dids, acc, bool(with_sound), caption, ents)
+            if not self._fp_album_start(alert, album, dids, acc,
+                                        bool(with_sound), bool(hide_cap)):
+                self._fp_toast('相册转发未开始，请稍后重试')
+                return False
             return True
         if kind is not None and nf:
-            st = self._fp_state(alert)
             if st is not None:
                 st['edit'] = False
             if path is not None:
@@ -5685,10 +5771,11 @@ class ScrollToMediaPlugin(BasePlugin):
             self._fp_edit_restore(sc)
         if sent:
             self._fp_clear_edits(alert)
-            st = self._fp_state(alert)
             if st is not None:
                 st['edit'] = False
             self._fp_done_tip(sent)
+            if int(getattr(self, '_fp_send_fail', 0) or 0):
+                self._fp_toast('%d 个对话发送失败' % int(self._fp_send_fail))
             try:
                 alert.dismiss()
             except Exception:
@@ -5708,24 +5795,15 @@ class ScrollToMediaPlugin(BasePlugin):
         if n <= 0:
             return False
         st = self._fp_state(alert)
-        dlg = _field(alert, 'selectedDialogs')
-        if dlg is None:
-            return False
-        try:
-            dn = int(dlg.size())
-        except Exception:
-            return False
-        dids = []
-        for i in range(dn):
-            try:
-                dids.append(int(dlg.keyAt(i)))
-            except Exception:
-                continue
+        if st is not None and st.get('silent'):
+            with_sound = False
+        dids = self._fp_dids(alert)
         if not dids:
             return False
         acc = self._fp_acc_of(alert)
         hide_cap = bool(st.get('cap')) if st is not None else False
         jobs = []
+        skip = 0
         for i in range(n):
             try:
                 mo = msgs.get(i)
@@ -5747,10 +5825,14 @@ class ScrollToMediaPlugin(BasePlugin):
             ents = self._fp_ents(mo, caption, acc)
             force = n > 1 and bool(self._fp_force_upload(mo, media, acc))
             if force and kind in ('photo', 'doc') and path is None:
-                return False
+                skip += 1
+                continue
             jobs.append((mo, kind, media, path, caption, ents, force))
         if not jobs:
-            self._fp_toast('文字已清空，没有可发送的内容')
+            if skip:
+                self._fp_toast('媒体尚未下载完成，请稍后重试')
+            else:
+                self._fp_toast('文字已清空，没有可发送的内容')
             return True
         sent = 0
         for mo, kind, media, path, caption, ents, force in jobs:
@@ -5769,6 +5851,8 @@ class ScrollToMediaPlugin(BasePlugin):
         if sent:
             self._fp_clear_edits(alert)
             self._fp_done_tip(sent)
+            if skip:
+                self._fp_toast('有 %d 条媒体未就绪，已跳过' % skip)
             try:
                 alert.dismiss()
             except Exception:
@@ -5839,10 +5923,6 @@ class ScrollToMediaPlugin(BasePlugin):
                     msgs = _field(grp, 'messages')
                     if msgs is not None and int(msgs.size()) > 1:
                         return msgs
-                else:
-                    pass
-            else:
-                pass
         except Exception:
             self._crit('fp_album_q')
         return None
@@ -5986,11 +6066,22 @@ class ScrollToMediaPlugin(BasePlugin):
             base = name.replace('/', '_').replace('\\', '_')
             if not base:
                 return path
-            dst = File(src.getParentFile(), base)
+            stage = File(src.getParentFile(), 'tc_stage')
+            try:
+                if not bool(stage.exists()):
+                    stage.mkdirs()
+            except Exception:
+                pass
+            self._fp_stage_gc(stage)
+            dst = File(stage, base)
             if str(dst.getAbsolutePath()) == str(src.getAbsolutePath()):
                 return path
             if bool(dst.exists()) and int(dst.length()) == int(src.length()):
-                return str(dst.getAbsolutePath())
+                try:
+                    if int(dst.lastModified()) >= int(src.lastModified()):
+                        return str(dst.getAbsolutePath())
+                except Exception:
+                    pass
             from java.io import FileInputStream, FileOutputStream
             ins = FileInputStream(src)
             outs = None
@@ -6058,6 +6149,8 @@ class ScrollToMediaPlugin(BasePlugin):
         return self._fp_no_forwards(mo, acc)
 
     def _fp_dl_wait(self, alert, mo, kind, media, dids, acc, with_sound, caption, ents, n):
+        if not self._fp_alive():
+            return
         if n == 0:
             self._fp_dl(mo, media, acc, kind)
             self._fp_toast('该内容禁止转发，正在下载后发送')
@@ -6066,8 +6159,6 @@ class ScrollToMediaPlugin(BasePlugin):
             except Exception:
                 pass
         p = self._fp_path_of(mo, media, acc)
-        if n < 2 or n % 30 == 0:
-            pass
         if p:
             sent = self._fp_upload_single(mo, p, dids, acc, with_sound, caption, ents)
             if sent:
@@ -6084,15 +6175,23 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             pass
 
-    def _fp_album_start(self, alert, msgs, dids, acc, with_sound, caption, ents):
+    def _fp_album_start(self, alert, msgs, dids, acc, with_sound, hide_cap):
+        try:
+            if msgs is None or int(msgs.size()) <= 0:
+                return False
+        except Exception:
+            return False
         try:
             self._fp_toast('相册需先下载，完成后自动发送')
             alert.dismiss()
         except Exception:
             pass
-        self._fp_album_tick(msgs, dids, acc, with_sound, caption, ents, 0)
+        self._fp_album_tick(msgs, dids, acc, with_sound, hide_cap, 0)
+        return True
 
-    def _fp_album_tick(self, msgs, dids, acc, with_sound, caption, ents, n):
+    def _fp_album_tick(self, msgs, dids, acc, with_sound, hide_cap, n):
+        if not self._fp_alive():
+            return
         try:
             cnt = int(msgs.size())
         except Exception:
@@ -6115,33 +6214,34 @@ class ScrollToMediaPlugin(BasePlugin):
                     if n == 0:
                         self._fp_dl(m, md, acc, k)
             rows.append((m, k, md, p))
-        if n < 2 or n % 30 == 0:
-            got = sum(1 for r in rows if r[3])
         if allp:
-            self._fp_album_post(rows, dids, acc, with_sound, caption, ents)
+            self._fp_album_post(rows, dids, acc, with_sound, hide_cap)
             return
         if n >= 150:
             self._fp_toast('相册下载超时，改为逐条发送')
+            good = 0
             for m, k, md, p in rows:
                 if md is None or p is None:
                     continue
-                cap = ''
-                try:
-                    cap = str(_field(m, 'caption') or '')
-                except Exception:
-                    cap = ''
-                self._fp_send_dids(m, k, md, p, cap, self._fp_ents(m, cap, acc),
-                                   dids, acc, with_sound)
+                cap = '' if hide_cap else self._fp_cap_of(m)
+                got = self._fp_send_dids(m, k, md, p, cap,
+                                         self._fp_ents(m, cap, acc), dids, acc, with_sound)
+                if got:
+                    good += got
+            if good:
+                self._fp_done_tip(good)
+            else:
+                self._fp_toast('相册发送失败，请重试')
             return
         try:
             from org.telegram.messenger import AndroidUtilities
             AndroidUtilities.runOnUIThread(
                 _JfRunner(self, lambda: self._fp_album_tick(
-                    msgs, dids, acc, with_sound, caption, ents, n + 1)), 400)
+                    msgs, dids, acc, with_sound, hide_cap, n + 1)), 400)
         except Exception:
             pass
 
-    def _fp_album_post(self, rows, dids, acc, with_sound, caption, ents):
+    def _fp_album_post(self, rows, dids, acc, with_sound, hide_cap):
         smi = jclass('org.telegram.messenger.SendMessagesHelper$SendingMediaInfo')
         inv = False
         if rows:
@@ -6149,43 +6249,45 @@ class ScrollToMediaPlugin(BasePlugin):
                 inv = bool(int(_field(_field(rows[0][0], 'messageOwner'), 'invert_media') or 0))
             except Exception:
                 inv = False
+        last = -1
+        for _i in range(len(rows) - 1, -1, -1):
+            if rows[_i][3] is not None:
+                last = _i
+                break
+        valid = 0
+        for r in rows:
+            if r[3] is not None:
+                valid += 1
         sent = 0
         for did in dids:
             try:
                 lst = jclass('java.util.ArrayList')()
-                last = len(rows) - 1
                 for idx, (m, _, _, p) in enumerate(rows):
                     if p is None:
                         continue
                     info = smi()
                     _set_field(info, 'path', p)
-                    try:
-                        if idx == last:
-                            _set_field(info, 'caption', caption if caption else None)
-                        else:
-                            _set_field(info, 'caption', None)
-                    except Exception:
-                        pass
-                    try:
-                        if idx == last and ents is not None:
-                            _set_field(info, 'entities', ents)
-                        else:
-                            _set_field(info, 'entities', _field(_field(m, 'messageOwner'), 'entities'))
-                    except Exception:
-                        pass
+                    cap = ''
+                    if not hide_cap:
+                        pend = self._fp_pending_text(m)
+                        if pend is not None:
+                            cap = pend
+                        elif idx == last:
+                            cap = self._fp_text(m)
+                    _set_field(info, 'caption', cap if cap else None)
+                    if cap:
+                        _set_field(info, 'entities', self._fp_ents(m, cap, acc))
+                    else:
+                        _set_field(info, 'entities', None)
                     self._fp_smi_meta(info, m)
                     lst.add(info)
                 if int(lst.size()) < 2:
                     for m, _, _, p in rows:
                         if p is None:
                             continue
-                        cap = ''
-                        try:
-                            cap = str(_field(m, 'caption') or '')
-                        except Exception:
-                            cap = ''
+                        cap = '' if hide_cap else self._fp_cap_of(m)
                         self._fp_upload_single(m, p, [did], acc, with_sound, cap,
-                                              self._fp_ents(m, cap, acc))
+                                               self._fp_ents(m, cap, acc))
                     sent += 1
                     continue
                 self._fp_psm(acc, lst, did, with_sound, inv)
@@ -6193,7 +6295,7 @@ class ScrollToMediaPlugin(BasePlugin):
             except Exception:
                 self._crit('fp_album')
         if sent:
-            self._fp_done_tip(len(rows))
+            self._fp_done_tip(max(1, valid) * sent)
         else:
             self._fp_toast('相册发送失败，看日志 [ERR] fp_album')
 
@@ -6214,19 +6316,8 @@ class ScrollToMediaPlugin(BasePlugin):
             spoilers = bool(mo.hasMediaSpoilers())
         except Exception:
             spoilers = False
-        if kind in ('photo', 'doc'):
-            ah = 0
-            rl = 0
-            try:
-                ah = int(_field(media, 'access_hash') or 0)
-            except Exception:
-                ah = -1
-            try:
-                fr = _field(media, 'file_reference')
-                rl = len(fr) if fr is not None else 0
-            except Exception:
-                rl = -1
         sent = 0
+        fail = 0
         for did in dids:
             try:
                 if kind == 'photo':
@@ -6244,8 +6335,10 @@ class ScrollToMediaPlugin(BasePlugin):
                 _set_field(p, 'invert_media', inv)
                 SendMessagesHelper.getInstance(acc).sendMessage(p)
                 sent += 1
-            except Exception:
-                self._crit('fp_send')
+            except Exception as e:
+                fail += 1
+                self.log('[ERR] fp_send did=%s %s' % (str(did), str(e)[:100]))
+        self._fp_send_fail = fail
         return sent
 
     def _fp_path_of(self, mo, doc, acc):
@@ -8126,10 +8219,7 @@ class ScrollToMediaPlugin(BasePlugin):
         for kwargs in (dict(key='fp_selftest', text='测试（提示与震动）', default=0,
                             items=list(labels), on_change=self._fp_selftest),
                        dict(key='fp_selftest', text='测试（提示与震动）', default=0,
-                            items=list(labels)),
-                       dict(key='fp_selftest_sw', text='测试（Toast + 震动，打开即测）',
-                            default=False,
-                            on_change=lambda v: self._fp_selftest(10) if v else None)):
+                            items=list(labels))):
             try:
                 return ui_settings.Selector(**kwargs)
             except Exception:
@@ -8600,7 +8690,7 @@ class ScrollToMediaPlugin(BasePlugin):
                 from org.telegram.messenger import DownloadController
                 ls = _field(DownloadController.getInstance(acc), 'downloadingFiles')
                 if ls is not None:
-                    for _i in range(4):
+                    for _i in range(64):
                         if not bool(ls.remove(mo)):
                             break
             except Exception:
