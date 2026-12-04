@@ -40,7 +40,15 @@ git push -u origin main
 
 （`update_index.py` 顶部的 `REPO_NAME / REPO_AUTHOR / REPO_HOME` 已填好并重新生成过索引，无需再改。）
 
-**以后每次更新**：
+**以后每次更新**（一键）：
+
+```powershell
+powershell -File .\发布更新.ps1
+```
+
+脚本自动完成：重跑 `update_index.py` → 按版本号提交 → 推送。
+
+手动版（等价步骤）：
 
 1. 替换 `plugins/ToolCollection/ToolCollection.plugin`（新版本插件）；
 2. 把插件文件头部的 `__version__` 加一（例如 `2.2.1` → `2.2.2`）——**必须递增**，客户端按版本号判断有没有更新；
