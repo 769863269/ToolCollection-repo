@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.4.8'
+__version__ = '2.4.9'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -3615,7 +3615,10 @@ class ScrollToMediaPlugin(BasePlugin):
         if chat is None:
             self._crit('fp_vchat')
             return
-        self._fp_menu_fire(chat, False, nq, native)
+        if native:
+            self._fp_native_forward(chat)
+            return
+        self._fp_menu_fire(chat, False, nq, False)
 
     def _fp_view_hook(self, layout, child):
         if layout is None:
@@ -4387,6 +4390,141 @@ class ScrollToMediaPlugin(BasePlugin):
         if int(n or 0) <= 0:
             n = self._fp_send_count(alert)
         self._fp_done_tip(max(1, int(n)))
+
+    def _fp_goto_ctx(self):
+        c = getattr(self, '_fp_chat_ref', None)
+        if c is not None:
+            try:
+                a = c.getParentActivity()
+                if a is not None:
+                    return a
+            except Exception:
+                pass
+        return self._fp_activity()
+
+    def _fp_goto_candidate(self, mc, did):
+        try:
+            a = abs(int(did))
+        except Exception:
+            return None
+        for c in (int(did), a, -a, -(a + 1000000000000), a - 1000000000000):
+            try:
+                ch = mc.getChat(c)
+            except Exception:
+                ch = None
+            if ch is not None:
+                return ch
+        return None
+
+    def _fp_goto_names(self, acc, dids):
+        out = []
+        try:
+            from org.telegram.messenger import MessagesController
+            mc = MessagesController.getInstance(acc)
+        except Exception:
+            return out
+        for did in dids:
+            name = ''
+            try:
+                ch = self._fp_goto_candidate(mc, did)
+                if ch is not None:
+                    name = str(_field(ch, 'title') or '')
+                if not name:
+                    try:
+                        u = mc.getUser(int(abs(int(did))))
+                    except Exception:
+                        u = None
+                    if u is not None:
+                        parts = []
+                        for f in ('first_name', 'last_name'):
+                            try:
+                                v = _field(u, f)
+                                if v:
+                                    parts.append(str(v))
+                            except Exception:
+                                pass
+                        name = ' '.join(parts)
+            except Exception:
+                name = ''
+            out.append((int(did), name or str(did)))
+        return out
+
+    def _fp_goto_chat(self, acc, did):
+        if not self._fp_alive():
+            return
+        try:
+            from org.telegram.ui import ChatActivity
+            target = ChatActivity.of(jlong(int(did)))
+        except Exception:
+            self._crit('fp_goto_of')
+            return
+        c = getattr(self, '_fp_chat_ref', None)
+        if c is not None:
+            try:
+                c.presentFragment(target)
+                return
+            except Exception:
+                pass
+        ctx = self._fp_goto_ctx()
+        if ctx is not None:
+            try:
+                ctx.presentFragment(target)
+                return
+            except Exception:
+                pass
+        self._crit('fp_goto')
+
+    def _fp_goto_dialog(self, acc, dids):
+        try:
+            if not bool(self.get_setting('forward_goto', True)):
+                return
+        except Exception:
+            return
+        if not self._fp_alive():
+            return
+        try:
+            ds = [int(d) for d in dids]
+        except Exception:
+            return
+        if not ds:
+            return
+        names = self._fp_goto_names(acc, ds)
+        if not names:
+            return
+        ctx = self._fp_goto_ctx()
+        if ctx is None:
+            return
+        try:
+            from java import jarray
+            from org.telegram.ui.ActionBar import AlertDialog
+            bu = AlertDialog.Builder(ctx)
+            bu.setTitle('已转发')
+            if len(names) == 1:
+                did, nm = names[0]
+                bu.setMessage('已转发到：%s' % nm)
+                bu.setPositiveButton('前往', _FpDialogClick(
+                    lambda d, w: self._fp_goto_chat(acc, did)))
+            else:
+                lines = ['已转发到 %d 个会话：' % len(names)]
+                for i in range(len(names)):
+                    lines.append('%d. %s' % (i + 1, names[i][1]))
+                bu.setMessage(u'\n'.join(lines))
+                shown = names[:6]
+                labels = ['前往：%s' % nm for _, nm in shown]
+                arr = jarray(jclass('java.lang.CharSequence'))(labels)
+                bu.setItems(arr, _FpDialogClick(
+                    lambda d, w: self._fp_goto_chat(acc, shown[int(w)][0])))
+            bu.setNegativeButton('关闭', None)
+            bu.show()
+        except Exception:
+            self._crit('fp_goto_dlg')
+
+    def _fp_after_ok(self, acc, dids, n=1):
+        self._fp_done_tip(n)
+        try:
+            self._fp_goto_dialog(acc, dids)
+        except Exception:
+            pass
 
     def _fp_toast(self, txt):
         try:
@@ -5942,7 +6080,7 @@ class ScrollToMediaPlugin(BasePlugin):
             if path is not None:
                 sent = self._fp_upload_single(mo, path, dids, acc, bool(with_sound), caption, ents)
                 if sent:
-                    self._fp_done_tip(sent)
+                    self._fp_after_ok(acc, dids, sent)
                 try:
                     alert.dismiss()
                 except Exception:
@@ -5959,7 +6097,7 @@ class ScrollToMediaPlugin(BasePlugin):
             self._fp_clear_edits(alert)
             if st is not None:
                 st['edit'] = False
-            self._fp_done_tip(sent)
+            self._fp_after_ok(acc, dids, sent)
             if int(getattr(self, '_fp_send_fail', 0) or 0):
                 self._fp_toast('%d 个对话发送失败' % int(self._fp_send_fail))
             try:
@@ -6035,7 +6173,7 @@ class ScrollToMediaPlugin(BasePlugin):
                 sent += got
         if sent:
             self._fp_clear_edits(alert)
-            self._fp_done_tip(sent)
+            self._fp_after_ok(acc, dids, sent)
             if skip:
                 self._fp_toast('有 %d 条媒体未就绪，已跳过' % skip)
             try:
@@ -6347,7 +6485,7 @@ class ScrollToMediaPlugin(BasePlugin):
         if p:
             sent = self._fp_upload_single(mo, p, dids, acc, with_sound, caption, ents)
             if sent:
-                self._fp_done_tip(sent)
+                self._fp_after_ok(acc, dids, sent)
             return
         if n >= 150:
             self._fp_toast('文件下载超时，未能发送')
@@ -6414,7 +6552,7 @@ class ScrollToMediaPlugin(BasePlugin):
                 if got:
                     good += got
             if good:
-                self._fp_done_tip(good)
+                self._fp_after_ok(acc, dids, good)
             else:
                 self._fp_toast('相册发送失败，请重试')
             return
@@ -6480,7 +6618,7 @@ class ScrollToMediaPlugin(BasePlugin):
             except Exception:
                 self._crit('fp_album')
         if sent:
-            self._fp_done_tip(max(1, valid) * sent)
+            self._fp_after_ok(acc, dids, max(1, valid) * sent)
         else:
             self._fp_toast('相册发送失败，看日志 [ERR] fp_album')
 
@@ -8373,6 +8511,8 @@ class ScrollToMediaPlugin(BasePlugin):
         tip = self._fp_tip_item()
         if tip is not None:
             items.append(tip)
+        items.append(ui_settings.Switch(key='forward_goto', text='转发后显示去向（可点击跳转）',
+                                        default=True, on_change=self._on_flag_change))
         return items
 
     def _fp_tip_item(self):
