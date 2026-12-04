@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.4.9'
+__version__ = '2.4.10'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -4254,7 +4254,7 @@ class ScrollToMediaPlugin(BasePlugin):
                     if native:
                         st0['native'] = True
                     self._fp_paint_icons(alert, st0)
-                    if native:
+                    if nq or native:
                         rowv = st0.get('row')
                         if rowv is not None:
                             try:
@@ -4486,7 +4486,7 @@ class ScrollToMediaPlugin(BasePlugin):
             ds = [int(d) for d in dids]
         except Exception:
             return
-        if not ds:
+        if len(ds) < 2:
             return
         names = self._fp_goto_names(acc, ds)
         if not names:
@@ -4498,22 +4498,13 @@ class ScrollToMediaPlugin(BasePlugin):
             from java import jarray
             from org.telegram.ui.ActionBar import AlertDialog
             bu = AlertDialog.Builder(ctx)
-            bu.setTitle('已转发')
-            if len(names) == 1:
-                did, nm = names[0]
-                bu.setMessage('已转发到：%s' % nm)
-                bu.setPositiveButton('前往', _FpDialogClick(
-                    lambda d, w: self._fp_goto_chat(acc, did)))
-            else:
-                lines = ['已转发到 %d 个会话：' % len(names)]
-                for i in range(len(names)):
-                    lines.append('%d. %s' % (i + 1, names[i][1]))
-                bu.setMessage(u'\n'.join(lines))
-                shown = names[:6]
-                labels = ['前往：%s' % nm for _, nm in shown]
-                arr = jarray(jclass('java.lang.CharSequence'))(labels)
-                bu.setItems(arr, _FpDialogClick(
-                    lambda d, w: self._fp_goto_chat(acc, shown[int(w)][0])))
+            bu.setTitle('已转发多个群组/频道成功')
+            bu.setMessage('已转发 %d 个群，前六个' % len(names))
+            shown = names[:6]
+            labels = ['%d. 前往 %s' % (i + 1, shown[i][1]) for i in range(len(shown))]
+            arr = jarray(jclass('java.lang.CharSequence'))(labels)
+            bu.setItems(arr, _FpDialogClick(
+                lambda d, w: self._fp_goto_chat(acc, shown[int(w)][0])))
             bu.setNegativeButton('关闭', None)
             bu.show()
         except Exception:
@@ -4836,7 +4827,7 @@ class ScrollToMediaPlugin(BasePlugin):
         st['tv_nq'] = tv_nq
         st['tv_sil'] = tv_sil
         self._fp_paint_icons(alert, st)
-        if st.get('native'):
+        if st.get('native') or st.get('nq'):
             try:
                 row.setVisibility(8)
             except Exception:
