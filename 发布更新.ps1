@@ -1,4 +1,4 @@
-# 发布更新：重新生成索引 → 提交 → 推送到 GitHub
+﻿# 发布更新：重新生成索引 → 提交 → 推送到 GitHub
 # 用法（在本目录右键“使用 PowerShell 运行”，或）：powershell -File .\发布更新.ps1
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
