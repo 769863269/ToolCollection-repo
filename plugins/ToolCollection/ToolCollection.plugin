@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.4.0'
+__version__ = '2.4.1'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -5660,7 +5660,6 @@ class ScrollToMediaPlugin(BasePlugin):
         if st.get('native'):
             self._fp_dbg_tip('路径: 原版转发，放行原生发送')
             return False
-        self._fp_dbg_tip('路径: 插件接管 on_send')
         acc0 = self._fp_acc_of(alert)
         try:
             msgs = _field(alert, 'sendingMessageObjects')
@@ -5683,9 +5682,11 @@ class ScrollToMediaPlugin(BasePlugin):
                     break
             if takeover:
                 return self._fp_send_edited(alert, with_sound)
+            self._fp_dbg_tip('路径: 原版转发，放行原生发送（%d 条无需改写）' % count)
             return False
         mo0 = self._fp_editable(alert)
         if mo0 is None:
+            self._fp_dbg_tip('路径: 原版转发，放行原生发送（取不到消息）')
             return False
         pend0 = self._fp_pending_text(mo0)
         if pend0 is not None:
@@ -5694,6 +5695,7 @@ class ScrollToMediaPlugin(BasePlugin):
         nf0 = self._fp_force_upload(mo0, md0, acc0)
         if nf0:
             return self._fp_send_copy_safe(alert, mo0, None, with_sound)
+        self._fp_dbg_tip('路径: 原版转发，放行原生发送')
         return False
 
     def _fp_send_copy_safe(self, alert, mo, text, with_sound):
