@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.4.17'
+__version__ = '2.4.19'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -363,18 +363,7 @@ class _VgmDrawHook(MethodHook):
 
     def after_hooked_method(self, param):
         try:
-            self.plugin._vgm_draw(param, False)
-        except Exception:
-            pass
-
-class _VgmOnDrawHook(MethodHook):
-
-    def __init__(self, plugin):
-        self.plugin = plugin
-
-    def after_hooked_method(self, param):
-        try:
-            self.plugin._vgm_draw(param, True)
+            self.plugin._vgm_draw(param)
         except Exception:
             pass
 
@@ -613,30 +602,6 @@ class _JfCellHook(MethodHook):
         except Exception:
             pass
 
-def _fp_edit_key(mo):
-    """消息唯一键 (account, dialogId, msgId)。编辑功能已于 v2.4.17 移除，
-    此函数暂无调用者，保留以备后续按消息定位的扩展使用。"""
-    if mo is None:
-        return None
-    try:
-        acc = int(_field(mo, 'currentAccount') or 0)
-        return (acc, int(mo.getDialogId()), int(mo.getId()))
-    except Exception:
-        return None
-
-class _FpDialogClick(dynamic_proxy(jclass('android.content.DialogInterface$OnClickListener'))):
-
-    def __init__(self, fn):
-        super().__init__()
-        self.fn = fn
-
-    def onClick(self, dialog, which):
-        try:
-            self.fn(dialog, which)
-        except Exception:
-            pass
-
-
 class _FpAttachHook(MethodHook):
 
     def __init__(self, plugin):
@@ -803,6 +768,10 @@ class _FpCreateMenuHook(MethodHook):
         try:
             self.plugin._fp_menu_chat = param.thisObject
             self.plugin._fp_menu_ts = time.time()
+            # 三点菜单不是消息菜单：立刻让「消息菜单上下文」失效，
+            # 阻止 _fp_row_inject(force=True) 的视图注入越过 has_fwd 门。
+            self.plugin._fp_menu_mo = None
+            self.plugin._fp_menu_mo_ts = 0.0
         except Exception:
             pass
 
@@ -955,8 +924,6 @@ class ScrollToMediaPlugin(BasePlugin):
         self._vgm_bg_ts = 0.0
         self._vgm_bg_val = None
         self._vgm_tried = False
-        self._vgm_ondraw_ok = False
-        self._vgm_ondraw_ts = 0.0
         self._vgm_jf = None
         self._vgm_on = False
         self._jf_hooks = []
@@ -1048,8 +1015,6 @@ class ScrollToMediaPlugin(BasePlugin):
             pass
     def _vgm_uninstall(self):
         self._vgm_tried = False
-        self._vgm_ondraw_ok = False
-        self._vgm_ondraw_ts = 0.0
         handles = self._vgm_draw_hooks
         self._vgm_draw_hooks = []
         for handle in handles:
@@ -1612,7 +1577,7 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             return False
 
-    def _vgm_draw(self, param, from_ondraw):
+    def _vgm_draw(self, param):
         try:
             cell = param.thisObject
         except Exception:
@@ -1624,13 +1589,6 @@ class ScrollToMediaPlugin(BasePlugin):
         self._vq_draw_fix(cell)
         if not self._vgm_on:
             return
-        if from_ondraw:
-            if self._vgm_ondraw_ts == 0.0:
-                self.log('[VGM] ondraw live')
-            self._vgm_ondraw_ts = time.time()
-        elif self._vgm_ondraw_ok:
-            if time.time() - self._vgm_ondraw_ts < 3.0:
-                return
         try:
             canvas = param.args[0]
         except Exception:
@@ -2235,6 +2193,7 @@ class ScrollToMediaPlugin(BasePlugin):
             return
         self._fp_menu_chat = chat
         self._fp_menu_mo = mo
+        self._fp_menu_mo_ts = time.time()
         self._fp_fwd_opt = -1
         try:
             from java.lang import Integer
@@ -2272,6 +2231,7 @@ class ScrollToMediaPlugin(BasePlugin):
             return
         self._fp_menu_chat = chat
         self._fp_menu_mo = mo
+        self._fp_menu_mo_ts = time.time()
         if items is None or options is None:
             return
         try:
@@ -2609,6 +2569,17 @@ class ScrollToMediaPlugin(BasePlugin):
         if not self._fp_view_on():
             return
         if layout is None or not self._fp_on():
+            return
+        # 只允许在「点消息弹出的菜单」上下文注入；三点菜单走 createMenu，
+        # 会把 _fp_menu_mo 清空，force=True 也不能再绕过这道门。
+        mo = getattr(self, '_fp_menu_mo', None)
+        mts = getattr(self, '_fp_menu_mo_ts', 0)
+        if mo is None or not mts:
+            return
+        try:
+            if (time.time() - float(mts)) > 2.0:
+                return
+        except Exception:
             return
         host = self._fp_item_host(layout)
         if host is None:
@@ -3242,11 +3213,6 @@ class ScrollToMediaPlugin(BasePlugin):
             raw = self.get_setting('forward_done_tip_mode', None)
         except Exception:
             raw = None
-        if raw is None:
-            try:
-                return 3 if bool(self.get_setting('forward_done_tip', True)) else 0
-            except Exception:
-                return 3
         if isinstance(raw, str):
             s = raw.strip()
             if not s or u'\u5173' in s:
