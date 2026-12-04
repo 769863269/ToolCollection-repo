@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "name": "ToolCollection 插件仓库",
+  "description": "实用功能插件：转发增强（原版/无引用/静默/编辑直发）、视频画质、滚动到媒体等。",
+  "author": "@Norden9527",
+  "homepage": "https://github.com/769863269/ToolCollection-repo",
+  "plugins": [
+    {
+      "id": "ToolCollection",
+      "name": "实用功能",
+      "version": "2.2.1",
+      "description": "好用的功能都会放进来",
+      "author": "@Norden9527",
+      "icon": "PhoebeX/2",
+      "category": [
+        "chats",
+        "media",
+        "tools"
+      ],
+      "app_version": ">=12.5.1",
+      "sdk_version": ">=1.4.0",
+      "file": "plugins/ToolCollection/ToolCollection.plugin",
+      "sha256": "2eec6ba1bacf526edb9be575f2fb845e569e4fe75979a448871d8d47a902c3ab",
+      "size": 319972,
+      "updated_at": "2026-12-04T01:41:00Z"
+    }
+  ]
+}
