@@ -20,9 +20,9 @@
       "app_version": ">=12.5.1",
       "sdk_version": ">=1.4.0",
       "file": "plugins/ToolCollection/ToolCollection.plugin",
-      "sha256": "976177980dce98f302179ed6b67617119e59d3fbccc0f686d0302ae5c14bbf91",
-      "size": 261180,
-      "updated_at": "2026-12-04T09:19:28Z"
+      "sha256": "3750916410eca71961873ed5ae2de080fe3c042ff983e4f57b7e922801121328",
+      "size": 261245,
+      "updated_at": "2026-12-04T09:31:09Z"
     }
   ]
 }

@@ -614,7 +614,8 @@ class _JfCellHook(MethodHook):
             pass
 
 def _fp_edit_key(mo):
-    """消息唯一键 (account, dialogId, msgId)；保留供以后扩展使用。"""
+    """消息唯一键 (account, dialogId, msgId)。编辑功能已于 v2.4.17 移除，
+    此函数暂无调用者，保留以备后续按消息定位的扩展使用。"""
     if mo is None:
         return None
     try:
@@ -2106,7 +2107,7 @@ class ScrollToMediaPlugin(BasePlugin):
             pkg = ctx.getPackageName()
             for nm in (('msg_forward', 'msg_forward2', 'ic_ab_forward', 'msg_plugins')
                        if pkg == 'com.exteraless.app' else
-                       ('msg_forward2', 'ic_ab_forward', 'msg_plugins', 'msg_edit')):
+                       ('msg_forward2', 'ic_ab_forward', 'msg_plugins')):
                 rid = int(res.getIdentifier(nm, 'drawable', pkg))
                 if rid:
                     return rid
@@ -2454,7 +2455,7 @@ class ScrollToMediaPlugin(BasePlugin):
         try:
             res = ctx.getResources()
             pkg = ctx.getPackageName()
-            for nm in ('msg_forward', 'msg_forward2', 'ic_ab_forward', 'msg_edit'):
+            for nm in ('msg_forward', 'msg_forward2', 'ic_ab_forward'):
                 rid = int(res.getIdentifier(nm, 'drawable', pkg))
                 if rid:
                     return rid
