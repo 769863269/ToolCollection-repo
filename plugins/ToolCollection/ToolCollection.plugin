@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.4.7'
+__version__ = '2.4.8'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -3270,6 +3270,31 @@ class ScrollToMediaPlugin(BasePlugin):
     def _fp_menu_has(self, items, lbl):
         return self._fp_menu_index(items, lbl) >= 0
 
+    def _fp_menu_drop(self, icons, items, options, labels):
+        try:
+            want = set(labels)
+            for i in range(int(items.size()) - 1, -1, -1):
+                try:
+                    if str(items.get(i)) not in want:
+                        continue
+                except Exception:
+                    continue
+                try:
+                    items.remove(i)
+                except Exception:
+                    pass
+                try:
+                    options.remove(i)
+                except Exception:
+                    pass
+                try:
+                    if icons is not None:
+                        icons.remove(i)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     def _fp_want_enh(self, chat, mo):
         if not self._fp_replace_forward():
             return True
@@ -3282,6 +3307,8 @@ class ScrollToMediaPlugin(BasePlugin):
         if chat is None or not self._fp_on():
             return
         if items is None or options is None or icons is None:
+            return
+        if mo is None:
             return
         self._fp_menu_chat = chat
         self._fp_menu_mo = mo
@@ -3318,6 +3345,8 @@ class ScrollToMediaPlugin(BasePlugin):
     def _fp_menu_insert(self, chat, mo, icons, items, options):
         if chat is None or not self._fp_on():
             return
+        if mo is None:
+            return
         self._fp_menu_chat = chat
         self._fp_menu_mo = mo
         if items is None or options is None:
@@ -3338,6 +3367,11 @@ class ScrollToMediaPlugin(BasePlugin):
                 except Exception:
                     pass
                 break
+        if self._fp_fwd_opt < 0:
+            self._fp_menu_drop(icons, items, options,
+                               (self._fp_menu_label(), self._fp_nq_label(),
+                                self._fp_native_label()))
+            return
         want_enh = self._fp_want_enh(chat, mo)
         lbl = self._fp_menu_label()
         nqlbl = self._fp_nq_label()
@@ -5814,7 +5848,7 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             count = 0
         if count > 1:
-            takeover = bool(st.get('silent'))
+            takeover = bool(st.get('silent')) or bool(st.get('nq'))
             for i in range(count):
                 try:
                     mo = msgs.get(i)
@@ -5842,6 +5876,8 @@ class ScrollToMediaPlugin(BasePlugin):
         nf0 = self._fp_force_upload(mo0, md0, acc0)
         if nf0:
             return self._fp_send_copy_safe(alert, mo0, None, with_sound)
+        if st.get('nq'):
+            return self._fp_send_copy_safe(alert, mo0, None, with_sound)
         self._fp_done_tip(1)
         return False
 
@@ -5866,10 +5902,13 @@ class ScrollToMediaPlugin(BasePlugin):
         if pend is not None:
             text = pend
         if text is None and not hide_cap:
-            try:
-                caption = str(_field(mo, 'caption') or '')
-            except Exception:
-                caption = ''
+            if kind is None:
+                caption = self._fp_text(mo)
+            else:
+                try:
+                    caption = str(_field(mo, 'caption') or '')
+                except Exception:
+                    caption = ''
             try:
                 ents = _field(_field(mo, 'messageOwner'), 'entities')
             except Exception:
