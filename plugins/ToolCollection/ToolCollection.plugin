@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.4.16'
+__version__ = '2.4.17'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -22,21 +22,6 @@ try:
     from hook_utils import get_private_field as _get_private_field
 except Exception:
     _get_private_field = None
-try:
-    from extera_utils.classes import Base as _FPE_BASE
-    from extera_utils.classes import java_subclass as _fpe_subclass
-    from extera_utils.classes import joverride as _fpe_override
-except Exception:
-    _FPE_BASE = object
-    _fpe_subclass = None
-
-    def _fpe_override(*a, **k):
-        if a and callable(a[0]) and not isinstance(a[0], (list, tuple, str)):
-            return a[0]
-
-        def deco(fn):
-            return fn
-        return deco
 ENTRY_CLASS = 'com.extera.plugins.scrolltomedia.MediaScrollCore'
 DEX_BEGIN = '__DEX_BEGIN__'
 DEX_END = '__DEX_END__'
@@ -628,19 +613,8 @@ class _JfCellHook(MethodHook):
         except Exception:
             pass
 
-class _FpeItem:
-
-    __slots__ = ('carrier', 'editable', 'original', 'initial', 'is_media')
-
-    def __init__(self, carrier, editable, original, initial, is_media):
-        self.carrier = carrier
-        self.editable = bool(editable)
-        self.original = original or ''
-        self.initial = initial if initial is not None else (original or '')
-        self.is_media = bool(is_media)
-
-
-def _fpe_edit_key(mo):
+def _fp_edit_key(mo):
+    """消息唯一键 (account, dialogId, msgId)；保留供以后扩展使用。"""
     if mo is None:
         return None
     try:
@@ -648,1056 +622,6 @@ def _fpe_edit_key(mo):
         return (acc, int(mo.getDialogId()), int(mo.getId()))
     except Exception:
         return None
-
-
-class _FpeCellDelegate(dynamic_proxy(
-        jclass('org.telegram.ui.Cells.ChatMessageCell$ChatMessageCellDelegate'))):
-
-    def canPerformActions(self):
-        return True
-
-
-def _fpe_touch_maker(page, index, cell):
-    idx = int(index)
-
-    def cb(v, ev):
-        try:
-            a = int(ev.getAction())
-        except Exception:
-            return False
-        if a != 1:
-            return False
-        try:
-            if bool(cell.isInsideBackground(float(ev.getX()), float(ev.getY()))):
-                page.fpe_tap(idx)
-            else:
-                page.fpe_tap_side(idx, v, cell, float(ev.getX()))
-        except Exception:
-            pass
-        return False
-    return cb
-
-
-def _fpe_tap_maker(page, index):
-    idx = int(index)
-
-    def cb(v):
-        page.fpe_tap(idx)
-    return cb
-
-
-class _FpeTapTouch(dynamic_proxy(jclass('android.view.View$OnTouchListener'))):
-
-    def __init__(self, fn):
-        super().__init__()
-        self.fn = fn
-
-    def onTouch(self, v, ev):
-        try:
-            return bool(self.fn(v, ev))
-        except Exception:
-            return False
-
-
-class _FpeTextWatch(dynamic_proxy(jclass('android.text.TextWatcher'))):
-
-    def __init__(self, fn):
-        super().__init__()
-        self.fn = fn
-
-    def beforeTextChanged(self, s, start, count, after):
-        pass
-
-    def onTextChanged(self, s, start, before, count):
-        pass
-
-    def afterTextChanged(self, s):
-        try:
-            self.fn()
-        except Exception:
-            pass
-
-
-_FPE_PAGE_READY = None
-_FPE_SDK_READY = False
-
-
-def _fpe_class_array(objs):
-    from java import jarray, jclass
-    cls = jclass('java.lang.Class')
-    vals = list(objs)
-    try:
-        return jarray(cls)(vals)
-    except Exception:
-        return jarray(cls, vals)
-
-
-class _FpeProxyShim(object):
-
-    def __init__(self, real):
-        self._real = real
-        self._six = None
-
-    def __getattr__(self, name):
-        return getattr(self._real, name)
-
-    def _sig6(self):
-        if self._six is not None:
-            return self._six
-        from java import jarray, jclass
-        jc = jclass('java.lang.Class')
-        lst = jclass('java.util.List')
-        cb = jclass('org.telegram.messenger.Utilities$Callback3Return')
-        sig = jarray(jc)([jc, cb, lst, lst, lst, lst])
-        owner = jc.forName('com.exteragram.messenger.plugins.utils.ClassProxy')
-        m = owner.getDeclaredMethod('createProxyClass', sig)
-        m.setAccessible(True)
-        self._six = m
-        return m
-
-    def createProxyClass(self, *args):
-        if len(args) != 9:
-            return self._real.createProxyClass(*args)
-        base, cb, hook, ifaces, methods, ctors, mspecs, fspecs, suffix = args
-        if hook is not None or ifaces or suffix:
-            return self._real.createProxyClass(*args)
-        from java import jarray, jclass
-        obj = jclass('java.lang.Object')
-        al = jclass('java.util.ArrayList')
-
-        def norm(v):
-            if isinstance(v, (list, tuple)):
-                out = al()
-                for item in v:
-                    out.add(item)
-                return out
-            return v
-
-        argv = jarray(obj)([base, cb, norm(methods), norm(ctors),
-                            norm(mspecs), norm(fspecs)])
-        return self._sig6().invoke(None, argv)
-
-
-def _fpe_instantiate(java_cls, *args):
-    try:
-        ctors = java_cls.getDeclaredConstructors()
-    except Exception:
-        ctors = []
-    for i in range(len(ctors)):
-        ctor = ctors[i]
-        try:
-            if len(ctor.getParameterTypes()) != len(args):
-                continue
-        except Exception:
-            continue
-        try:
-            ctor.setAccessible(True)
-        except Exception:
-            pass
-        try:
-            return ctor.newInstance(*args)
-        except Exception as exc:
-            try:
-                cause = exc.getCause()
-            except Exception:
-                cause = None
-            if cause is not None:
-                raise
-            continue
-    return java_cls(*args)
-
-
-def _fpe_sdk_patch():
-    global _FPE_SDK_READY
-    if _FPE_SDK_READY:
-        return
-    _FPE_SDK_READY = True
-    try:
-        import extera_utils.classes as xc
-    except Exception:
-        return
-    broken = False
-    try:
-        xc._to_java_class_array([jclass('java.lang.Object')])
-    except Exception:
-        broken = True
-    if not broken:
-        return
-    try:
-        xc._to_java_class_array = _fpe_class_array
-    except Exception:
-        pass
-    try:
-        xc.ClassProxy = _FpeProxyShim(xc.ClassProxy)
-    except Exception:
-        pass
-    try:
-        xc._instantiate_java = _fpe_instantiate
-    except Exception:
-        pass
-
-
-def _fpe_page_bind():
-    global _FPE_PAGE_READY, _FPE_PAGE_FAIL
-    if _FPE_PAGE_READY is not None:
-        return _FPE_PAGE_READY
-    _fpe_sdk_patch()
-    _FPE_PAGE_READY = _FpePage
-    return _FPE_PAGE_READY
-
-
-@_fpe_subclass(jclass('org.telegram.ui.ActionBar.BaseFragment'))
-class _FpePage(_FPE_BASE):
-
-    fpe_items = None
-    fpe_texts = None
-    fpe_selected = 0
-    fpe_finished = False
-    fpe_expanded = False
-    fpe_editor = None
-    fpe_holder = None
-    fpe_panel = None
-    fpe_strip = None
-    fpe_trailing = None
-    fpe_label = None
-    fpe_on_result = None
-    fpe_multi = False
-    fpe_cells = None
-    fpe_syncing = False
-
-    def fpe_setup(self, items, on_result):
-        self.fpe_items = list(items)
-        self.fpe_texts = [it.initial for it in self.fpe_items]
-        self.fpe_multi = len(self.fpe_items) > 1
-        sel = 0
-        for i, it in enumerate(self.fpe_items):
-            if it.editable:
-                sel = i
-                break
-        self.fpe_selected = sel
-        self.fpe_on_result = on_result
-        self.fpe_finished = False
-        self.fpe_expanded = not self.fpe_multi
-
-    @_fpe_override(arg_types=['android.content.Context'])
-    def createView(self, context):
-        from android.widget import LinearLayout, FrameLayout, ScrollView
-        from org.telegram.messenger import AndroidUtilities
-        from org.telegram.ui.Components import LayoutHelper
-        from org.telegram.ui.ActionBar import Theme
-        try:
-            self.getActionBar().setAddToContainer(False)
-        except Exception:
-            pass
-        self.hasOwnBackground = True
-        _set_field(self, 'hasOwnBackground', True)
-        root = FrameLayout(context)
-        self.fpe_wallpaper_bg(root)
-        column = LinearLayout(context)
-        column.setOrientation(1)
-        column.setPadding(
-            0, int(AndroidUtilities.statusBarHeight), 0, int(AndroidUtilities.navigationBarHeight))
-        column.addView(self.fpe_topbar(context),
-                       LayoutHelper.createLinear(-1, 56))
-        holder = FrameLayout(context)
-        self.fpe_holder = holder
-        scroll = ScrollView(context)
-        scroll.setFillViewport(True)
-        scroll.addView(holder, FrameLayout.LayoutParams(-1, -1))
-        column.addView(scroll, LayoutHelper.createLinear(-1, 0, 1.0))
-        self.fpe_show_preview()
-        panel = self.fpe_panel_create(context)
-        self.fpe_panel = panel
-        panel.setVisibility(0 if self.fpe_expanded else 8)
-        column.addView(panel, LayoutHelper.createLinear(-1, -2, 8.0, 4.0, 8.0, 8.0))
-        strip = self.fpe_mk_strip(context)
-        self.fpe_strip = strip
-        column.addView(strip, LayoutHelper.createLinear(-1, 56, 8.0, 4.0, 8.0, 8.0))
-        root.addView(column, LayoutHelper.createFrame(-1, -1.0))
-        self.fragmentView = root
-        return root
-
-    def fpe_wallpaper_bg(self, view):
-        try:
-            from org.telegram.ui.ActionBar import Theme
-            from org.telegram.messenger import AndroidUtilities
-            dr = Theme.getCachedWallpaperNonBlocking()
-            if dr is not None:
-                w = int(AndroidUtilities.displaySize.x)
-                h = int(AndroidUtilities.displaySize.y)
-                if w <= 0 or h <= 0:
-                    w, h = 1080, 2400
-                dr.setBounds(0, 0, w, h)
-                view.setBackground(dr)
-                return
-        except Exception:
-            pass
-        try:
-            view.setBackgroundColor(self.fpe_color('key_chat_wallpaper', -16777216))
-        except Exception:
-            pass
-
-    def fpe_mk_strip(self, context):
-        from android.widget import TextView
-        from org.telegram.messenger import AndroidUtilities
-        from org.telegram.ui.ActionBar import Theme
-        tv = TextView(context)
-        tv.setTextSize(2, 17.0)
-        tv.setTextColor(self.fpe_color('key_chat_messagePanelHint', -8355712))
-        tv.setGravity(17)
-        try:
-            tv.setBackground(Theme.createRoundRectDrawable(
-                int(AndroidUtilities.dp(28.0)),
-                self.fpe_color('key_chat_messagePanelBackground', -1)))
-        except Exception:
-            pass
-        tv.setText('点按消息进行编辑')
-        tv.setVisibility(8 if self.fpe_expanded else 0)
-        tv.setOnClickListener(_FpClick(lambda v: self.fpe_select(self.fpe_selected)))
-        return tv
-
-    def fpe_color(self, key, dflt):
-        try:
-            from org.telegram.ui.ActionBar import Theme
-            rp = None
-            try:
-                rp = self.resourceProvider
-            except Exception:
-                rp = None
-            if rp is not None:
-                return int(Theme.getColor(getattr(Theme, key), rp))
-            return int(Theme.getColor(getattr(Theme, key)))
-        except Exception:
-            return int(dflt)
-
-    def fpe_circle(self, context, res_name, size):
-        from android.widget import ImageView
-        from org.telegram.messenger import AndroidUtilities
-        from org.telegram.ui.ActionBar import Theme
-        from android.graphics import PorterDuffColorFilter
-        iv = ImageView(context)
-        iv.setScaleType(jclass('android.widget.ImageView$ScaleType').CENTER)
-        rid = self.fpe_res_drawable(res_name)
-        if rid:
-            iv.setImageResource(rid)
-        try:
-            iv.setColorFilter(PorterDuffColorFilter(
-                self.fpe_color('key_chat_messagePanelIcons', -1),
-                jclass('android.graphics.PorterDuff$Mode').SRC_IN))
-        except Exception:
-            pass
-        try:
-            iv.setBackground(Theme.createRoundRectDrawable(
-                int(AndroidUtilities.dp(size / 2.0)),
-                self.fpe_color('key_chat_messagePanelBackground', -1)))
-        except Exception:
-            pass
-        return iv
-
-    def fpe_res_drawable(self, name):
-        try:
-            from org.telegram.messenger import ApplicationLoader
-            ctx = ApplicationLoader.applicationContext
-            return int(ctx.getResources().getIdentifier(name, 'drawable',
-                                                        ctx.getPackageName()))
-        except Exception:
-            return 0
-
-    def fpe_topbar(self, context):
-        from android.widget import FrameLayout, LinearLayout, TextView, ImageView
-        from org.telegram.messenger import AndroidUtilities
-        from org.telegram.ui.Components import LayoutHelper
-        bar = FrameLayout(context)
-        back = self.fpe_circle(context, 'ic_ab_back', 56)
-        back.setOnClickListener(_FpClick(lambda v: self.fpe_go_back()))
-        bar.addView(back, LayoutHelper.createFrame(56, 56.0, 19, 8.0, 0.0, 0.0, 0.0))
-        title = LinearLayout(context)
-        title.setOrientation(1)
-        title.setGravity(16)
-        title.setPadding(int(AndroidUtilities.dp(16.0)), 0, int(AndroidUtilities.dp(16.0)), 0)
-        try:
-            from org.telegram.ui.ActionBar import Theme
-            title.setBackground(Theme.createRoundRectDrawable(
-                int(AndroidUtilities.dp(28.0)),
-                self.fpe_color('key_chat_messagePanelBackground', -1)))
-        except Exception:
-            pass
-        tv = TextView(context)
-        tv.setTextSize(2, 18.0)
-        tv.setTypeface(AndroidUtilities.bold())
-        tv.setTextColor(self.fpe_color('key_chat_messagePanelText', -16777216))
-        tv.setMaxLines(1)
-        tv.setText('转发编辑')
-        title.addView(tv)
-        if self.fpe_multi:
-            sub = TextView(context)
-            sub.setTextSize(2, 14.0)
-            sub.setTextColor(self.fpe_color('key_chat_messagePanelHint', -8355712))
-            sub.setMaxLines(1)
-            sub.setText('%d 条消息' % len(self.fpe_items))
-            title.addView(sub)
-        bar.addView(title, LayoutHelper.createFrame(-2, 56.0, 19, 68.0, 0.0, 0.0, 0.0))
-        action = self.fpe_circle(context, 'entiny_eye' if self.fpe_expanded else 'msg_send', 56)
-        action.setOnClickListener(_FpClick(lambda v: self.fpe_action()))
-        self.fpe_trailing = action
-        bar.addView(action, LayoutHelper.createFrame(56, 56.0, 21, 0.0, 0.0, 8.0, 0.0))
-        return bar
-
-    def fpe_action(self):
-        if self.fpe_expanded:
-            self.fpe_apply()
-        else:
-            self.fpe_done()
-
-    def fpe_panel_create(self, context):
-        from android.widget import LinearLayout, ImageView, TextView
-        from org.telegram.messenger import AndroidUtilities
-        from org.telegram.ui.Components import LayoutHelper, EditTextCaption
-        from org.telegram.ui.ActionBar import Theme
-        from android.graphics import PorterDuffColorFilter
-        from android.text import InputType
-        box = LinearLayout(context)
-        box.setOrientation(1)
-        try:
-            box.setBackground(Theme.createRoundRectDrawable(
-                int(AndroidUtilities.dp(24.0)),
-                self.fpe_color('key_chat_messagePanelBackground', -1)))
-        except Exception:
-            pass
-        accent = self.fpe_color('key_chat_messagePanelSend', -15625336)
-        header = LinearLayout(context)
-        header.setGravity(16)
-        ic = ImageView(context)
-        ic.setScaleType(jclass('android.widget.ImageView$ScaleType').CENTER)
-        rid = self.fpe_res_drawable('msg_edit')
-        if rid:
-            ic.setImageResource(rid)
-        try:
-            ic.setColorFilter(PorterDuffColorFilter(
-                accent, jclass('android.graphics.PorterDuff$Mode').SRC_IN))
-        except Exception:
-            pass
-        header.addView(ic, LayoutHelper.createLinear(44, 44, 4.0, 0.0, 0.0, 0.0))
-        lb = TextView(context)
-        lb.setTextSize(2, 15.0)
-        lb.setTypeface(AndroidUtilities.bold())
-        lb.setTextColor(accent)
-        cur = self.fpe_items[self.fpe_selected]
-        lb.setText('说明' if cur.is_media else '编辑')
-        self.fpe_label = lb
-        header.addView(lb, LayoutHelper.createLinear(0, -2, 1.0, 16, 4, 0, 0, 0))
-        header.addView(self.fpe_tool(context, 'msg_retry', accent,
-                                     lambda v: self.fpe_reset_to_original()),
-                      LayoutHelper.createLinear(44, 44))
-        header.addView(self.fpe_tool(context, 'msg_delete', accent,
-                                     lambda v: self.fpe_strip_links_into_editor()),
-                      LayoutHelper.createLinear(44, 44))
-        header.addView(self.fpe_tool(context, 'msg_close', accent,
-                                     lambda v: self.fpe_set_expanded(False)),
-                      LayoutHelper.createLinear(44, 44, 0.0, 0.0, 4.0, 0.0))
-        box.addView(header, LayoutHelper.createLinear(-1, 46))
-        ed = EditTextCaption(context, self.fpe_provider())
-        ed.setBackground(None)
-        ed.setTextSize(2, 16.0)
-        ed.setTextColor(self.fpe_color('key_chat_messagePanelText', -16777216))
-        ed.setHintTextColor(self.fpe_color('key_chat_messagePanelHint', -8355712))
-        ed.setHint('说明' if cur.is_media else '消息')
-        ed.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                        | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES)
-        ed.setMinLines(1)
-        ed.setMaxLines(5)
-        ed.setGravity(51)
-        try:
-            ed.setCursorColor(self.fpe_color('key_chat_messagePanelCursor', -15625336))
-            ed.setCursorSize(int(AndroidUtilities.dp(20.0)))
-            ed.setCursorWidth(1.5)
-        except Exception:
-            pass
-        ed.setPadding(int(AndroidUtilities.dp(16.0)), int(AndroidUtilities.dp(8.0)),
-                      int(AndroidUtilities.dp(8.0)), int(AndroidUtilities.dp(12.0)))
-        ed.setText(self.fpe_texts[self.fpe_selected])
-        try:
-            ed.setSelection(len(str(self.fpe_texts[self.fpe_selected])))
-        except Exception:
-            pass
-        try:
-            ed.addTextChangedListener(_FpeTextWatch(self.fpe_on_edit_change))
-        except Exception:
-            self._crit('fpe_watch')
-        self.fpe_editor = ed
-        send = ImageView(context)
-        send.setScaleType(jclass('android.widget.ImageView$ScaleType').CENTER)
-        srid = self.fpe_res_drawable('msg_send')
-        if srid:
-            send.setImageResource(srid)
-        try:
-            send.setColorFilter(PorterDuffColorFilter(
-                -1, jclass('android.graphics.PorterDuff$Mode').SRC_IN))
-        except Exception:
-            pass
-        try:
-            send.setBackground(Theme.createCircleDrawable(
-                int(AndroidUtilities.dp(38.0)), accent))
-        except Exception:
-            pass
-        send.setOnClickListener(_FpClick(lambda v: self.fpe_done()))
-        row = LinearLayout(context)
-        row.setGravity(80)
-        row.addView(ed, LayoutHelper.createLinear(0, -2, 1.0))
-        row.addView(send, LayoutHelper.createLinear(38, 38, 80, 0.0, 0.0, 8.0, 8.0))
-        box.addView(row, LayoutHelper.createLinear(-1, -2))
-        return box
-
-    def fpe_provider(self):
-        try:
-            return self.resourceProvider
-        except Exception:
-            return None
-
-    def fpe_tool(self, context, res_name, accent, on_click):
-        from android.widget import ImageView
-        from android.graphics import PorterDuffColorFilter
-        iv = ImageView(context)
-        iv.setScaleType(jclass('android.widget.ImageView$ScaleType').CENTER)
-        rid = self.fpe_res_drawable(res_name)
-        if rid:
-            iv.setImageResource(rid)
-        try:
-            iv.setColorFilter(PorterDuffColorFilter(
-                accent, jclass('android.graphics.PorterDuff$Mode').SRC_IN))
-        except Exception:
-            pass
-        iv.setOnClickListener(_FpClick(on_click))
-        return iv
-
-    def fpe_sync_text(self):
-        if self.fpe_syncing:
-            return
-        ed = self.fpe_editor
-        if ed is None:
-            return
-        try:
-            txt = str(ed.getText().toString())
-        except Exception:
-            return
-        try:
-            self.fpe_texts[self.fpe_selected] = txt
-        except Exception:
-            pass
-
-    def fpe_on_edit_change(self):
-        if self.fpe_syncing:
-            return
-        self.fpe_sync_text()
-        self.fpe_refresh_cell(self.fpe_selected)
-
-    def fpe_refresh_cell(self, index):
-        try:
-            i = int(index)
-        except Exception:
-            return
-        if i < 0 or i >= len(self.fpe_items):
-            return
-        item = self.fpe_items[i]
-        if not item.editable:
-            return
-        cells = self.fpe_cells
-        if not cells:
-            return
-        try:
-            cell = cells.get(i)
-        except Exception:
-            return
-        if cell is None:
-            return
-        try:
-            msg = self.fpe_copy_with_text(item.carrier, str(self.fpe_texts[i] or ''))
-            cell.setMessageObject(msg, None, False, False, False)
-        except Exception:
-            self._crit('fpe_refresh')
-
-    def fpe_set_editor_text(self, txt):
-        self.fpe_syncing = True
-        try:
-            self.fpe_editor.setText(txt)
-            self.fpe_editor.setSelection(len(str(txt)))
-        except Exception:
-            pass
-        finally:
-            self.fpe_syncing = False
-
-
-    def fpe_tap(self, index):
-        self.fpe_sync_text()
-        if self.fpe_multi or not self.fpe_expanded:
-            self.fpe_select(index)
-
-    def fpe_tap_side(self, index, row, cell, ex):
-        try:
-            vw = int(row.getWidth())
-            bw = int(cell.getBackgroundDrawableRight()) - int(cell.getBackgroundDrawableLeft())
-            if vw <= 0 or bw <= 0:
-                return
-            left_blank = (vw - bw) // 2
-            if 0 <= float(ex) <= float(left_blank) and float(ex) < float(left_blank):
-                self.fpe_tap(index)
-        except Exception:
-            pass
-
-    def fpe_select(self, index):
-        try:
-            idx = int(index)
-        except Exception:
-            return
-        if idx < 0 or idx >= len(self.fpe_items):
-            return
-        item = self.fpe_items[idx]
-        if not item.editable:
-            return
-        self.fpe_selected = idx
-        try:
-            self.fpe_label.setText('说明' if item.is_media else '编辑')
-            self.fpe_editor.setHint('说明' if item.is_media else '消息')
-        except Exception:
-            pass
-        self.fpe_set_editor_text(self.fpe_texts[idx])
-        self.fpe_refresh_cell(idx)
-        self.fpe_set_expanded(True)
-
-    def fpe_set_expanded(self, value):
-        from org.telegram.messenger import AndroidUtilities
-        self.fpe_expanded = bool(value)
-        try:
-            self.fpe_panel.setVisibility(0 if value else 8)
-        except Exception:
-            pass
-        try:
-            self.fpe_strip.setVisibility(8 if value else 0)
-        except Exception:
-            pass
-        try:
-            rid = self.fpe_res_drawable('entiny_eye' if value else 'msg_send')
-            if rid:
-                self.fpe_trailing.setImageResource(rid)
-        except Exception:
-            pass
-        if value:
-            try:
-                ed = self.fpe_editor
-                ed.requestFocus()
-                AndroidUtilities.showKeyboard(ed)
-            except Exception:
-                pass
-        else:
-            try:
-                AndroidUtilities.hideKeyboard(self.fpe_editor)
-            except Exception:
-                pass
-
-    def fpe_show_preview(self):
-        from android.widget import LinearLayout, FrameLayout
-        from org.telegram.ui.Cells import ChatMessageCell
-        try:
-            ctx = self.getContext()
-        except Exception:
-            ctx = None
-        holder = self.fpe_holder
-        if ctx is None or holder is None:
-            return
-        try:
-            acc = int(self.getCurrentAccount())
-        except Exception:
-            acc = 0
-        if self.fpe_cells is None:
-            self.fpe_cells = {}
-        column = LinearLayout(ctx)
-        column.setOrientation(1)
-        delegate = _FpeCellDelegate()
-        for i, item in enumerate(self.fpe_items):
-            msg = item.carrier
-            if item.editable:
-                msg = self.fpe_copy_with_text(item.carrier, self.fpe_texts[i])
-            try:
-                cell = ChatMessageCell(ctx, acc, False, None, self.fpe_provider())
-                cell.isChat = False
-                cell.setFullyDraw(True)
-                cell.setDelegate(delegate)
-                cell.setMessageObject(msg, None, False, False, False)
-            except Exception:
-                continue
-            row = FrameLayout(ctx)
-            row.setOnClickListener(_FpClick(_fpe_tap_maker(self, i)))
-            cell.setOnTouchListener(_FpeTapTouch(_fpe_touch_maker(self, i, cell)))
-            try:
-                row.addView(cell, FrameLayout.LayoutParams(-1, -2))
-            except Exception:
-                continue
-            column.addView(row, LinearLayout.LayoutParams(-1, -2))
-            try:
-                self.fpe_cells[i] = cell
-            except Exception:
-                pass
-        holder.setOnClickListener(_FpClick(lambda v: None))
-        try:
-            holder.removeAllViews()
-            holder.addView(column, FrameLayout.LayoutParams(-1, -2, 80))
-        except Exception:
-            pass
-
-    def fpe_copy_with_text(self, source, text):
-        from org.telegram.messenger import MediaDataController, MessageObject
-        from org.telegram.tgnet import SerializedData
-        from org.telegram.tgnet import TLRPC
-        from java import jarray
-        try:
-            owner = _field(source, 'messageOwner')
-            data = SerializedData()
-            owner.serializeToStream(data)
-            read = SerializedData(data.toByteArray())
-            ctor = getattr(TLRPC.Message, 'TLdeserialize')
-            copy = ctor(read, read.readInt32(False), False)
-            plain = str(text or '')
-            if plain == '':
-                plain = ' '
-            holder = jarray(jclass('java.lang.CharSequence'))([plain])
-            ents = MediaDataController.getInstance(0).getEntities(holder, True)
-            copy.message = plain
-            copy.entities = ents if ents is not None else jclass('java.util.ArrayList')()
-            return MessageObject(0, copy, True, False)
-        except Exception:
-            return source
-
-    def fpe_reset_to_original(self):
-        try:
-            orig = self.fpe_items[self.fpe_selected].original
-            self.fpe_texts[self.fpe_selected] = orig
-            self.fpe_set_editor_text(orig)
-        except Exception:
-            pass
-        self.fpe_refresh_cell(self.fpe_selected)
-
-    def fpe_strip_links_into_editor(self):
-        try:
-            txt = str(self.fpe_editor.getText().toString())
-        except Exception:
-            txt = str(self.fpe_texts[self.fpe_selected] or '')
-        out = self.fpe_without_links(txt)
-        try:
-            self.fpe_texts[self.fpe_selected] = out
-            self.fpe_set_editor_text(out)
-        except Exception:
-            pass
-        self.fpe_refresh_cell(self.fpe_selected)
-
-    def fpe_without_links(self, text):
-        try:
-            import re
-            s = re.sub(r'https?://\S+', '', str(text or ''))
-            return ' '.join(s.split())
-        except Exception:
-            return text
-
-    def fpe_apply(self):
-        self.fpe_sync_text()
-        if self.fpe_has_empty():
-            return
-        self.fpe_show_preview()
-
-    def fpe_has_empty(self):
-        for i, item in enumerate(self.fpe_items):
-            if not item.editable:
-                continue
-            if item.is_media:
-                continue
-            if not str(self.fpe_texts[i] or '').strip():
-                self.fpe_toast('消息不能为空')
-                return True
-        return False
-
-    def fpe_toast(self, txt):
-        try:
-            from android.widget import Toast
-            from org.telegram.messenger import ApplicationLoader
-            Toast.makeText(ApplicationLoader.applicationContext, txt, 0).show()
-        except Exception:
-            pass
-
-    def fpe_done(self):
-        self.fpe_sync_text()
-        if self.fpe_has_empty():
-            return
-        self.fpe_finished = True
-        result = {}
-        for i, item in enumerate(self.fpe_items):
-            if not item.editable:
-                continue
-            cur = str(self.fpe_texts[i] or '')
-            if cur != str(item.original or ''):
-                try:
-                    key = _fpe_edit_key(item.carrier)
-                    if key is not None:
-                        result[key] = cur
-                except Exception:
-                    pass
-        try:
-            self.finishFragment()
-        except Exception:
-            pass
-        cb = self.fpe_on_result
-        if cb is not None:
-            try:
-                cb(result)
-            except Exception:
-                pass
-
-    def fpe_go_back(self):
-        if self.fpe_dirty():
-            self.fpe_confirm_discard()
-        else:
-            self.fpe_leave()
-
-    def fpe_dirty(self):
-        self.fpe_sync_text()
-        for i, item in enumerate(self.fpe_items):
-            if str(self.fpe_texts[i] or '') != str(item.initial or ''):
-                return True
-        return False
-
-    def fpe_confirm_discard(self):
-        try:
-            from org.telegram.ui.ActionBar import AlertDialog
-            ctx = self.getParentActivity()
-            if ctx is None:
-                self.fpe_leave()
-                return
-            b = AlertDialog.Builder(ctx, self.fpe_provider())
-            b.setTitle('放弃更改')
-            b.setMessage('确定要放弃编辑吗？')
-            b.setNegativeButton('取消', None)
-            b.setPositiveButton('放弃', None)
-            d = b.create()
-            d.show()
-
-            def on_click(dialog, which):
-                try:
-                    if int(which) == -1:
-                        self.fpe_leave()
-                except Exception:
-                    pass
-                try:
-                    dialog.dismiss()
-                except Exception:
-                    pass
-            d.setButton(-1, '放弃', _FpDialogClick(on_click))
-            d.setButton(-2, '取消', _FpDialogClick(lambda dd, w: dd.dismiss()))
-        except Exception:
-            self.fpe_leave()
-
-    def fpe_leave(self):
-        self.fpe_finished = True
-        try:
-            self.finishFragment()
-        except Exception:
-            pass
-        cb = self.fpe_on_result
-        if cb is not None:
-            try:
-                cb(None)
-            except Exception:
-                pass
-
-    @_fpe_override(arg_types=[])
-    def onFragmentDestroy(self):
-        try:
-            super().onFragmentDestroy()
-        except Exception:
-            pass
-        if not self.fpe_finished:
-            self.fpe_finished = True
-            cb = self.fpe_on_result
-            if cb is not None:
-                try:
-                    cb(None)
-                except Exception:
-                    pass
-
-_FPE_PAGE_CLASS = None
-_FPE_PAGE_FAIL = None
-
-
-def _fpe_units(msgs):
-    out = []
-    order = []
-    groups = {}
-    try:
-        n = int(msgs.size())
-    except Exception:
-        return out
-    for i in range(n):
-        try:
-            msg = msgs.get(i)
-        except Exception:
-            continue
-        gid = 0
-        try:
-            gid = int(msg.getGroupIdForUse())
-        except Exception:
-            gid = 0
-        if gid == 0:
-            out.append([msg])
-            continue
-        lst = groups.get(gid)
-        if lst is None:
-            lst = []
-            groups[gid] = lst
-            order.append(lst)
-            out.append(lst)
-        lst.append(msg)
-    return out
-
-
-def _fpe_flag(msg, name):
-    try:
-        fn = getattr(msg, name)
-        return bool(fn())
-    except Exception:
-        return False
-
-
-def _fpe_is_text_carrier(msg):
-    for name in ('isPoll', 'isTodo', 'isLocation', 'isLiveLocation', 'isGame',
-                 'isInvoice', 'isStoryMedia', 'isVoiceOnce', 'isRoundOnce',
-                 'isSticker', 'isAnimatedSticker'):
-        if _fpe_flag(msg, name):
-            return False
-    try:
-        typ = int(msg.type)
-    except Exception:
-        typ = 0
-    if typ == 0:
-        return True
-    if _fpe_flag(msg, 'isAnimatedEmoji'):
-        return True
-    if _fpe_flag(msg, 'isPhoto') or _fpe_flag(msg, 'isVideo'):
-        return True
-    if _fpe_flag(msg, 'isRoundVideo'):
-        return True
-    try:
-        if msg.document is not None:
-            return True
-    except Exception:
-        pass
-    try:
-        if msg.caption is not None:
-            return True
-    except Exception:
-        pass
-    return False
-
-
-def _fpe_editable_msg(unit):
-    if not unit:
-        return None
-    first = unit[0]
-    try:
-        gid = int(first.getGroupIdForUse())
-    except Exception:
-        gid = 0
-    album = len(unit) > 1
-    carrier = None
-    for msg in unit:
-        try:
-            if msg.messageOwner is None:
-                return None
-        except Exception:
-            return None
-        if album:
-            try:
-                if int(msg.getGroupIdForUse()) != gid:
-                    return None
-            except Exception:
-                return None
-        if not _fpe_is_text_carrier(msg):
-            return None
-        if carrier is None:
-            cap = None
-            try:
-                cap = msg.caption
-            except Exception:
-                cap = None
-            body = ''
-            try:
-                body = str(msg.messageOwner.message or '')
-            except Exception:
-                body = ''
-            if cap is not None or body:
-                carrier = msg
-    if not album:
-        return first
-    if gid == 0:
-        return None
-    return carrier if carrier is not None else first
-
-
-def _fpe_text_only(msg):
-    try:
-        if int(msg.type) == 0:
-            return True
-    except Exception:
-        pass
-    return _fpe_flag(msg, 'isAnimatedEmoji')
-
-
-def _fpe_forward_text(msg):
-    txt = None
-    try:
-        from org.telegram.ui import ChatActivity
-        txt = ChatActivity.getMessageCaption(msg, None, None)
-    except Exception:
-        txt = None
-    if txt is None and _fpe_text_only(msg):
-        try:
-            from org.telegram.ui import ChatActivity
-            txt = ChatActivity.getMessageContent(msg, jlong(0), False)
-        except Exception:
-            txt = None
-    if txt is None and not _fpe_text_only(msg):
-        try:
-            txt = msg.messageOwner.message
-        except Exception:
-            txt = None
-    return '' if txt is None else str(txt)
-
-
-def _fpe_editable_text(msg):
-    try:
-        owner = msg.messageOwner
-        raw = owner.message
-    except Exception:
-        return _fpe_forward_text(msg)
-    if not raw:
-        return _fpe_forward_text(msg)
-    try:
-        from org.telegram.ui.Components import ChatActivityEnterView
-        from java import jarray
-        from android.graphics import Paint
-        ents = owner.entities
-        lst = jclass('java.util.ArrayList')()
-        if ents is not None:
-            try:
-                for i in range(int(ents.size())):
-                    lst.add(ents.get(i))
-            except Exception:
-                pass
-        fm = Paint().getFontMetricsInt()
-        out = ChatActivityEnterView.applyMessageEntities(lst, str(raw), fm)
-        if out is not None:
-            return str(out)
-    except Exception:
-        pass
-    return str(raw)
-
-
 
 class _FpDialogClick(dynamic_proxy(jclass('android.content.DialogInterface$OnClickListener'))):
 
@@ -2998,8 +1922,6 @@ class ScrollToMediaPlugin(BasePlugin):
         self._fp_menu_mo = None
         self._fp_chat_ref = None
         self._fp_vdone = {}
-        self._fp_edits = {}
-        self._fp_edit_originals = {}
         self._fp_vr = {}
         try:
             _FP_UI[0] = None
@@ -3673,7 +2595,6 @@ class ScrollToMediaPlugin(BasePlugin):
             return
 
 
-
     def _fp_menu_recent(self):
         ts = getattr(self, '_fp_menu_ts', 0)
         if not ts:
@@ -4040,8 +2961,8 @@ class ScrollToMediaPlugin(BasePlugin):
             else:
                 v['ts'] = time.time()
         if v is None and create:
-            v = {'edit': False, 'orig': '', 'saved': '', 'btn': None,
-                 'cap': False, 'silent': False, 'nq': False, 'obj': alert, 'ts': time.time()}
+            v = {'cap': False, 'silent': False, 'nq': False, 'obj': alert,
+                 'ts': time.time()}
             st[k] = v
             if len(st) > 8:
                 for kk in list(st.keys())[:-8]:
@@ -4065,9 +2986,6 @@ class ScrollToMediaPlugin(BasePlugin):
             return
         try:
             key = int(id(alert))
-            cur = st.get(key)
-            if cur is not None and not cur.get('keep_edits'):
-                self._fp_clear_edits(alert)
             st.pop(key, None)
         except Exception:
             pass
@@ -4120,7 +3038,6 @@ class ScrollToMediaPlugin(BasePlugin):
             return None
 
     def _fp_show_dialog(self, alert):
-        self._fpe_page_ref = None
         cands = []
         fr = self._fp_host()
         if fr is not None:
@@ -4135,11 +3052,6 @@ class ScrollToMediaPlugin(BasePlugin):
         for fr in cands:
             if fr is None:
                 continue
-            try:
-                if '_FpePage' in str(fr.getClass().getName()):
-                    continue
-            except Exception:
-                pass
             try:
                 fr.showDialog(alert)
             except Exception:
@@ -4366,11 +3278,33 @@ class ScrollToMediaPlugin(BasePlugin):
             self._fp_tip_last = now
         except Exception:
             pass
-        msg = '已转发'
+        k = 1
         try:
-            k = int(n)
-            if k > 1:
+            k = max(1, int(n))
+        except Exception:
+            k = 1
+        dn = 0
+        try:
+            dids = getattr(self, '_fp_last_dids', None)
+            if dids:
+                dn = len(dids)
+        except Exception:
+            dn = 0
+        try:
+            if dn == 1:
+                msg = '已转发到 1 个对话'
+            elif dn > 1:
+                msg = '已转发到 %d 个对话' % dn
+            elif k > 1:
                 msg = '已转发 %d 条' % k
+            else:
+                msg = '已转发'
+            if dn >= 1 and k > 1:
+                msg = '%s，共 %d 条' % (msg, k)
+        except Exception:
+            msg = '已转发'
+        try:
+            self._fp_last_dids = None
         except Exception:
             pass
         if mode in (1, 3):
@@ -4537,10 +3471,6 @@ class ScrollToMediaPlugin(BasePlugin):
         if st.get('nq'):
             _set_field(alert, 'hideSendersName', True)
         if st.get('row') is not None:
-            try:
-                self._fp_attach_edit(alert, st)
-            except Exception:
-                self._crit('fp_editbtn2')
             return
         try:
             self._fp_build_row(alert, st)
@@ -4550,10 +3480,6 @@ class ScrollToMediaPlugin(BasePlugin):
             self._fp_fold_attach(alert, st)
         except Exception:
             self._crit('fp_foldatt')
-        try:
-            self._fp_attach_edit(alert, st)
-        except Exception:
-            self._crit('fp_editbtn')
 
     def _fp_icon(self, ctx, names, tint):
         from android.widget import ImageView
@@ -5251,61 +4177,6 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             self._crit('fp_fold_set')
 
-    def _fp_attach_edit(self, alert, st):
-        from android.widget import TextView
-        from org.telegram.messenger import AndroidUtilities
-        from org.telegram.ui.Components import LayoutHelper
-        f2 = _field(alert, 'frameLayout2')
-        if f2 is None:
-            return
-        ctx = f2.getContext()
-        gray = self._fp_theme('key_windowBackgroundWhiteGrayIcon', -9079435)
-        if st.get('btn') is not None:
-            return
-        cv = _field(alert, 'commentTextView')
-        if cv is not None and not st.get('pad'):
-            try:
-                cv.setPadding(cv.getPaddingLeft(), cv.getPaddingTop(),
-                              cv.getPaddingRight() + int(AndroidUtilities.dp(44.0)),
-                              cv.getPaddingBottom())
-                st['pad'] = True
-            except Exception:
-                pass
-        btn = self._fp_icon(ctx, ('msg_edit',), gray)
-        btn.setOnClickListener(_FpClick(lambda v: self._fp_on_edit_tap(alert, v)))
-        btn.setOnLongClickListener(_FpLongClick(lambda v: self._fp_open_editor(alert)))
-        grav = int(jclass('android.view.Gravity').RIGHT) | int(jclass('android.view.Gravity').BOTTOM)
-        try:
-            f2.addView(btn, LayoutHelper.createFrame(40.0, 40.0, grav, 0.0, 0.0, 68.0, 5.0))
-        except Exception as e:
-            self._crit('fp_editbtn')
-            return
-        try:
-            btn.bringToFront()
-        except Exception:
-            pass
-        st['btn'] = btn
-        note = TextView(ctx)
-        note.setText('已编辑')
-        note.setTextSize(13.0)
-        note.setTextColor(self._fp_theme('key_undo_infoColor', -16776961))
-        try:
-            from org.telegram.ui.ActionBar import Theme
-            note.setBackground(Theme.createRoundRectDrawable(
-                AndroidUtilities.dp(10.0), self._fp_theme('key_undo_background', -13421773)))
-            note.setPadding(AndroidUtilities.dp(10.0), AndroidUtilities.dp(6.0),
-                            AndroidUtilities.dp(10.0), AndroidUtilities.dp(6.0))
-        except Exception:
-            pass
-        note.setVisibility(4)
-        g2 = int(jclass('android.view.Gravity').TOP) | int(jclass('android.view.Gravity').CENTER_HORIZONTAL)
-        try:
-            f2.addView(note, LayoutHelper.createFrame(-2, -2.0, g2, 0.0, -34.0, 0.0, 0.0))
-            st['note'] = note
-        except Exception:
-            st['note'] = None
-        self._fp_paint_btn(alert, st)
-
     def _fp_fwd_grab(self, chat):
         if chat is None or not self._fp_on():
             return False
@@ -5345,362 +4216,6 @@ class ScrollToMediaPlugin(BasePlugin):
             return False
         return True
 
-    def _fp_on_edit_tap(self, alert, v):
-        self._fp_edit_dialog(alert)
-
-    def _fp_set_pending(self, mo, txt, quiet=False):
-        try:
-            key = _fpe_edit_key(mo)
-        except Exception:
-            key = None
-        if key is None:
-            self._fp_toast('无法定位这条消息')
-            return False
-        pend, originals = self._fp_pend_maps()
-        try:
-            owner = _field(mo, 'messageOwner')
-            if owner is not None and key not in originals:
-                originals[key] = (owner, _field(owner, 'message'),
-                                  _field(owner, 'entities'))
-        except Exception:
-            pass
-        pend[key] = str(txt or '')
-        if not quiet:
-            if pend[key]:
-                self._fp_toast('已修改，发送时生效')
-            else:
-                self._fp_toast('文字已清空，发送时不再带文字')
-        return True
-
-    def _fp_edit_dialog(self, alert):
-        if alert is None or not self._fp_on():
-            return
-        mo = self._fp_editable(alert)
-        if mo is None:
-            self._fp_toast('没有可编辑的消息')
-            return
-        cur = ''
-        try:
-            cur = str(self._fp_text(mo) or '')
-        except Exception:
-            cur = ''
-        act = None
-        try:
-            from org.telegram.ui import LaunchActivity
-            fr = LaunchActivity.getSafeLastFragment()
-            if fr is not None:
-                act = fr.getParentActivity()
-        except Exception:
-            act = None
-        if act is None:
-            act = self._fp_activity()
-        if act is None:
-            self._fp_toast('无法打开编辑框')
-            self._crit('fp_edit_ctx')
-            return
-        multi = 0
-        try:
-            msgs = _field(alert, 'sendingMessageObjects')
-            multi = int(msgs.size()) if msgs is not None else 0
-        except Exception:
-            multi = 0
-        try:
-            from org.telegram.ui.ActionBar import AlertDialog
-            from org.telegram.messenger import AndroidUtilities
-            from android.widget import EditText
-            ed = EditText(act)
-            try:
-                ed.setText(str(cur))
-                ed.setSelection(int(len(cur)))
-            except Exception:
-                pass
-            try:
-                from android.text import InputType
-                ed.setInputType(int(InputType.TYPE_CLASS_TEXT)
-                                | int(InputType.TYPE_TEXT_FLAG_MULTI_LINE))
-            except Exception:
-                pass
-            try:
-                m = int(AndroidUtilities.dp(16.0))
-                ed.setPadding(m, int(AndroidUtilities.dp(8.0)), m,
-                              int(AndroidUtilities.dp(8.0)))
-            except Exception:
-                pass
-            b = AlertDialog.Builder(act)
-            b.setTitle('编辑转发文字')
-            if multi > 1:
-                b.setMessage('已选 %d 条，这里改的是第 1 条；其余可在面板里长按铅笔逐条改' % multi)
-            b.setView(ed)
-            d = b.create()
-
-            def on_ok(dlg, w):
-                try:
-                    txt = str(ed.getText().toString())
-                except Exception:
-                    txt = ''
-                self._fp_set_pending(mo, txt, True)
-                try:
-                    dlg.dismiss()
-                except Exception:
-                    pass
-                if not self._fp_send_edited(alert, True):
-                    self._fp_toast('请先勾选要转发到的对话')
-                    return
-                try:
-                    alert.dismiss()
-                except Exception:
-                    pass
-
-            d.setButton(-1, '确定并发送', _FpDialogClick(on_ok))
-            d.setButton(-2, '取消', _FpDialogClick(lambda dlg, w: dlg.dismiss()))
-            d.show()
-            try:
-                ed.requestFocus()
-            except Exception:
-                pass
-        except Exception:
-            self._crit('fp_edit_dlg')
-            self._fp_toast('打开编辑框失败')
-
-    def _fp_open_editor(self, alert):
-        if alert is None:
-            return
-        try:
-            msgs = _field(alert, 'sendingMessageObjects')
-        except Exception:
-            msgs = None
-        if msgs is None or int(msgs.size()) <= 0:
-            self._fp_toast('没有可编辑的消息')
-            return
-        units = _fpe_units(msgs)
-        if not units:
-            self._fp_toast('没有可编辑的消息')
-            return
-        host = self._fp_host()
-        if host is None:
-            self._fp_toast('无法打开编辑页')
-            self._crit('fp_host')
-            return
-        items = []
-        for unit in units:
-            carrier = _fpe_editable_msg(unit)
-            if carrier is None:
-                items.append(_FpeItem(unit[0], False, '', '', False))
-            else:
-                original = _fpe_editable_text(carrier)
-                items.append(_FpeItem(carrier, True, original, original,
-                                      not _fpe_text_only(carrier)))
-        page_cls = _fpe_page_bind()
-        if page_cls is None:
-            self._fp_toast('编辑页不可用')
-            self._crit('fp_page')
-            return
-        acc = self._fp_acc_of(alert)
-        copy = None
-        try:
-            from java.util import ArrayList as _AL0
-            arr = _AL0()
-            for i in range(int(msgs.size())):
-                arr.add(msgs.get(i))
-            copy = arr
-        except Exception:
-            copy = None
-            self._crit('fp_copyarr')
-        if copy is None:
-            self._fp_toast('无法打开编辑页')
-            return
-        st = self._fp_state(alert)
-        if st is not None:
-            st['editing_units'] = len(items)
-            st['keep_edits'] = True
-        try:
-            alert.dismiss()
-        except Exception:
-            if st is not None:
-                st['keep_edits'] = False
-            self._crit('fp_dismiss')
-            return
-        plugin = self
-
-        def on_result(result):
-            if result is None:
-                pending = False
-                try:
-                    for i in range(int(copy.size())):
-                        if plugin._fp_pending_text(copy.get(i)) is not None:
-                            pending = True
-                            break
-                except Exception:
-                    pending = False
-                if not pending:
-                    return
-            try:
-                from org.telegram.messenger import AndroidUtilities
-            except Exception:
-                AndroidUtilities = None
-
-            def step(round_):
-                try:
-                    plugin._fp_apply_edits(copy, result)
-                except Exception:
-                    plugin._crit('fp_applyedits')
-                try:
-                    if plugin._fp_reopen_sheet(host, copy):
-                        return
-                except Exception:
-                    plugin._crit('fp_reopen')
-                if round_ >= 2:
-                    plugin._crit('fp_reopen_give')
-                    return
-                try:
-                    AndroidUtilities.runOnUIThread(
-                        _JfRunner(self, lambda: step(round_ + 1)),
-                        260 + round_ * 200)
-                except Exception:
-                    pass
-
-            if AndroidUtilities is not None:
-                try:
-                    AndroidUtilities.runOnUIThread(_JfRunner(self, lambda: step(0)), 380)
-                    return
-                except Exception:
-                    pass
-            step(0)
-        try:
-            page = page_cls.new_instance()
-            try:
-                page.setCurrentAccount(acc)
-            except Exception:
-                _set_field(page, 'currentAccount', int(acc))
-            page.fpe_setup(items, on_result)
-            inst = page.java
-            host.presentFragment(inst)
-            self._fpe_page_ref = page
-        except Exception:
-            self._crit('fp_present')
-            self._fp_toast('打开编辑页失败')
-
-    def _fp_apply_edits(self, msgs, result):
-        try:
-            n = int(msgs.size())
-        except Exception:
-            return
-        edits = {}
-        try:
-            for k in result.keys():
-                if isinstance(k, (list, tuple)) and len(k) == 3:
-                    edits[(int(k[0]), int(k[1]), int(k[2]))] = result[k]
-        except Exception:
-            return
-        if not edits:
-            return
-        pend, originals = self._fp_pend_maps()
-        for i in range(n):
-            try:
-                mo = msgs.get(i)
-                key = _fpe_edit_key(mo)
-            except Exception:
-                continue
-            if key not in edits:
-                continue
-            txt = str(edits[key] or '')
-            pend[key] = txt
-            try:
-                owner = mo.messageOwner
-                if owner is not None:
-                    if key not in originals:
-                        originals[key] = (owner, _field(owner, 'message'),
-                                          _field(owner, 'entities'))
-                    owner.message = txt
-                    try:
-                        from org.telegram.messenger import MediaDataController
-                        from java import jarray
-                        holder = jarray(jclass('java.lang.CharSequence'))([txt])
-                        owner.entities = MediaDataController.getInstance(
-                            int(mo.currentAccount)).getEntities(holder, True)
-                    except Exception:
-                        owner.entities = None
-            except Exception:
-                self._crit('fp_applyone')
-
-    def _fp_pending_text(self, mo):
-        pend = getattr(self, '_fp_edits', None)
-        if not pend:
-            return None
-        try:
-            return pend.get(_fpe_edit_key(mo))
-        except Exception:
-            return None
-
-    def _fp_clear_edits(self, alert):
-        pend = getattr(self, '_fp_edits', None)
-        originals = getattr(self, '_fp_edit_originals', None)
-        if not pend and not originals:
-            return
-        n = 0
-        try:
-            msgs = _field(alert, 'sendingMessageObjects')
-            n = int(msgs.size()) if msgs is not None else 0
-        except Exception:
-            n = 0
-        if n <= 0:
-            if originals:
-                for _k in list(originals.keys()):
-                    saved = originals.get(_k)
-                    try:
-                        owner = saved[0] if saved else None
-                        if owner is not None:
-                            _set_field(owner, 'message', saved[1])
-                            _set_field(owner, 'entities', saved[2])
-                    except Exception:
-                        pass
-            if pend is not None:
-                pend.clear()
-            if originals is not None:
-                originals.clear()
-            return
-        for i in range(n):
-            try:
-                key = _fpe_edit_key(msgs.get(i))
-            except Exception:
-                continue
-            if pend is not None:
-                pend.pop(key, None)
-            saved = originals.pop(key, None) if originals is not None else None
-            if saved is None:
-                continue
-            owner, message, entities = saved
-            if owner is None:
-                continue
-            _set_field(owner, 'message', message)
-            _set_field(owner, 'entities', entities)
-
-    def _fp_reopen_sheet(self, host, msgs):
-        chat = getattr(self, '_fp_chat_ref', None)
-        if chat is None:
-            self._crit('fp_reopen_chat')
-            return False
-        act = None
-        for holder in (host, chat):
-            if holder is None:
-                continue
-            try:
-                a = holder.getParentActivity()
-                if a is not None:
-                    act = a
-                    break
-            except Exception:
-                continue
-        if act is None:
-            act = self._fp_activity()
-        ok = False
-        try:
-            ok = bool(self._fp_open_sheet(chat, act, msgs, False))
-        except Exception:
-            self._crit('fp_reopen_open')
-            return False
-        return ok
-
     def _fp_host(self):
         try:
             from org.telegram.ui import LaunchActivity
@@ -5718,29 +4233,6 @@ class ScrollToMediaPlugin(BasePlugin):
             pass
         return None
 
-    def _fp_paint_btn(self, alert, st):
-        accent = self._fp_theme('key_dialogTextBlue2', -11740160)
-        gray = self._fp_panel_gray()
-        on = bool(st.get('edit'))
-        btn = st.get('btn')
-        if btn is not None:
-            try:
-                rid = 0
-                res = btn.getContext().getResources()
-                pkg = btn.getContext().getPackageName()
-                rid = int(res.getIdentifier('msg_close' if on else 'msg_edit', 'drawable', pkg))
-                if rid:
-                    btn.setImageResource(rid)
-                self._fp_tint(btn, accent if on else gray)
-            except Exception:
-                pass
-        note = st.get('note')
-        if note is not None:
-            try:
-                note.setVisibility(0 if on else 4)
-            except Exception:
-                pass
-
     def _fp_dids(self, alert):
         dlg = _field(alert, 'selectedDialogs')
         if dlg is None:
@@ -5755,27 +4247,18 @@ class ScrollToMediaPlugin(BasePlugin):
                 out.append(int(dlg.keyAt(i)))
             except Exception:
                 continue
+        if out:
+            try:
+                self._fp_last_dids = out
+            except Exception:
+                pass
         return out or None
 
     def _fp_cap_of(self, mo):
-        p = self._fp_pending_text(mo)
-        if p is not None:
-            return p
         try:
             return str(_field(mo, 'caption') or '')
         except Exception:
             return ''
-
-    def _fp_pend_maps(self):
-        pend = getattr(self, '_fp_edits', None)
-        if pend is None:
-            pend = {}
-            self._fp_edits = pend
-        originals = getattr(self, '_fp_edit_originals', None)
-        if originals is None:
-            originals = {}
-            self._fp_edit_originals = originals
-        return pend, originals
 
     def _fp_alive(self):
         if getattr(self, '_unloaded', False):
@@ -5839,7 +4322,6 @@ class ScrollToMediaPlugin(BasePlugin):
                     tv.setTextColor(col)
                 except Exception:
                     pass
-        self._fp_paint_btn(alert, st)
 
     def _fp_tip(self, kind):
         if kind == 'cap':
@@ -5873,24 +4355,6 @@ class ScrollToMediaPlugin(BasePlugin):
     def _fp_flip_cap(self, alert):
         self._fp_flip(alert, 'cap', 'hideCaption')
 
-    def _fp_editable(self, alert):
-        try:
-            msgs = _field(alert, 'sendingMessageObjects')
-            if msgs is not None and int(msgs.size()) == 1:
-                return msgs.get(0)
-        except Exception:
-            pass
-        mo = getattr(self, '_fp_menu_mo', None)
-        if mo is not None:
-            return mo
-        try:
-            msgs = _field(alert, 'sendingMessageObjects')
-            if msgs is not None and int(msgs.size()) > 0:
-                return msgs.get(0)
-        except Exception:
-            pass
-        return None
-
     def _fp_on_send(self, alert, with_sound):
         if alert is None or not self._fp_on():
             return False
@@ -5908,29 +4372,32 @@ class ScrollToMediaPlugin(BasePlugin):
             count = 0
         if count > 1:
             takeover = bool(st.get('silent')) or bool(st.get('nq'))
-            for i in range(count):
-                try:
-                    mo = msgs.get(i)
-                except Exception:
-                    return False
-                if self._fp_pending_text(mo) is not None:
-                    takeover = True
-                    break
-                _, media = self._fp_media(mo)
-                if self._fp_force_upload(mo, media, acc0):
-                    takeover = True
-                    break
+            if not takeover:
+                for i in range(count):
+                    try:
+                        mo = msgs.get(i)
+                    except Exception:
+                        return False
+                    _, media = self._fp_media(mo)
+                    if self._fp_force_upload(mo, media, acc0):
+                        takeover = True
+                        break
             if takeover:
-                return self._fp_send_edited(alert, with_sound)
+                return self._fp_send_copy_multi(alert, msgs, count, with_sound)
             self._fp_done_tip(count)
             return False
-        mo0 = self._fp_editable(alert)
+        mo0 = None
+        try:
+            _msgs0 = _field(alert, 'sendingMessageObjects')
+            if _msgs0 is not None and int(_msgs0.size()) == 1:
+                mo0 = _msgs0.get(0)
+        except Exception:
+            mo0 = None
+        if mo0 is None:
+            mo0 = getattr(self, '_fp_menu_mo', None)
         if mo0 is None:
             self._fp_done_tip(1)
             return False
-        pend0 = self._fp_pending_text(mo0)
-        if pend0 is not None:
-            return self._fp_send_edited(alert, with_sound)
         _, md0 = self._fp_media(mo0)
         nf0 = self._fp_force_upload(mo0, md0, acc0)
         if nf0:
@@ -5947,6 +4414,24 @@ class ScrollToMediaPlugin(BasePlugin):
             self.log('[ERR] fp_scopy: %s' % str(e)[:120])
             return False
 
+    def _fp_send_copy_multi(self, alert, msgs, count, with_sound):
+        try:
+            n = int(msgs.size()) if msgs is not None else 0
+        except Exception:
+            n = 0
+        for i in range(min(n, max(0, int(count or 0)))):
+            try:
+                mo = msgs.get(i)
+            except Exception:
+                continue
+            self._fp_send_copy_safe(alert, mo, None, with_sound)
+        self._fp_done_tip(max(1, int(count or 1)))
+        try:
+            alert.dismiss()
+        except Exception:
+            pass
+        return True
+
     def _fp_send_copy(self, alert, mo, text, with_sound):
         st = self._fp_state(alert)
         if st is not None and st.get('silent'):
@@ -5957,9 +4442,6 @@ class ScrollToMediaPlugin(BasePlugin):
         if kind is not None:
             path = self._fp_path_of(mo, media, acc)
         hide_cap = bool(st.get('cap')) if st is not None else False
-        pend = self._fp_pending_text(mo)
-        if pend is not None:
-            text = pend
         if text is None and not hide_cap:
             if kind is None:
                 caption = self._fp_text(mo)
@@ -5988,16 +4470,12 @@ class ScrollToMediaPlugin(BasePlugin):
         if kind is not None:
             nf = self._fp_force_upload(mo, media, acc)
         if album is not None:
-            if st is not None:
-                st['edit'] = False
             if not self._fp_album_start(alert, album, dids, acc,
                                         bool(with_sound), bool(hide_cap)):
                 self._fp_toast('相册转发未开始，请稍后重试')
                 return False
             return True
         if kind is not None and nf:
-            if st is not None:
-                st['edit'] = False
             if path is not None:
                 sent = self._fp_upload_single(mo, path, dids, acc, bool(with_sound), caption, ents)
                 if sent:
@@ -6009,15 +4487,11 @@ class ScrollToMediaPlugin(BasePlugin):
             else:
                 self._fp_dl_wait(alert, mo, kind, media, dids, acc, bool(with_sound), caption, ents, 0)
             return True
-        sc = self._fp_edit_scope(mo, caption, ents)
         try:
             sent = self._fp_send_dids(mo, kind, media, path, caption, ents, dids, acc, bool(with_sound))
-        finally:
-            self._fp_edit_restore(sc)
+        except Exception:
+            sent = False
         if sent:
-            self._fp_clear_edits(alert)
-            if st is not None:
-                st['edit'] = False
             self._fp_done_tip(sent)
             if int(getattr(self, '_fp_send_fail', 0) or 0):
                 self._fp_toast('%d 个对话发送失败' % int(self._fp_send_fail))
@@ -6029,117 +4503,6 @@ class ScrollToMediaPlugin(BasePlugin):
         self._crit('fp_send_fail')
         self._fp_toast('发送失败，请重试')
         return True
-
-    def _fp_send_edited(self, alert, with_sound):
-        try:
-            msgs = _field(alert, 'sendingMessageObjects')
-            n = int(msgs.size()) if msgs is not None else 0
-        except Exception:
-            return False
-        if n <= 0:
-            return False
-        st = self._fp_state(alert)
-        if st is not None and st.get('silent'):
-            with_sound = False
-        dids = self._fp_dids(alert)
-        if not dids:
-            return False
-        acc = self._fp_acc_of(alert)
-        hide_cap = bool(st.get('cap')) if st is not None else False
-        jobs = []
-        skip = 0
-        for i in range(n):
-            try:
-                mo = msgs.get(i)
-            except Exception:
-                return False
-            pend = self._fp_pending_text(mo)
-            kind, media = self._fp_media(mo)
-            path = None
-            if kind is not None:
-                path = self._fp_path_of(mo, media, acc)
-            if hide_cap:
-                caption = ''
-            elif pend is not None:
-                caption = pend
-            else:
-                caption = self._fp_text(mo)
-            if kind is None and not caption:
-                continue
-            ents = self._fp_ents(mo, caption, acc)
-            force = n > 1 and bool(self._fp_force_upload(mo, media, acc))
-            if force and kind in ('photo', 'doc') and path is None:
-                skip += 1
-                continue
-            jobs.append((mo, kind, media, path, caption, ents, force))
-        if not jobs:
-            if skip:
-                self._fp_toast('媒体尚未下载完成，请稍后重试')
-            else:
-                self._fp_toast('文字已清空，没有可发送的内容')
-            return True
-        sent = 0
-        for mo, kind, media, path, caption, ents, force in jobs:
-            sc = self._fp_edit_scope(mo, caption, ents)
-            try:
-                if force and kind in ('photo', 'doc'):
-                    got = self._fp_upload_single(mo, path, dids, acc,
-                                                 bool(with_sound), caption, ents)
-                else:
-                    got = self._fp_send_dids(mo, kind, media, path, caption, ents,
-                                             dids, acc, bool(with_sound))
-            finally:
-                self._fp_edit_restore(sc)
-            if got:
-                sent += got
-        if sent:
-            self._fp_clear_edits(alert)
-            self._fp_done_tip(sent)
-            if skip:
-                self._fp_toast('有 %d 条媒体未就绪，已跳过' % skip)
-            try:
-                alert.dismiss()
-            except Exception:
-                pass
-            return True
-        self._crit('fp_send_edited')
-        self._fp_toast('发送失败，请重试')
-        return True
-
-    def _fp_edit_scope(self, mo, new_text, ents):
-        saved = {}
-        try:
-            owner = _field(mo, 'messageOwner')
-            saved['mo'] = mo
-            saved['owner'] = owner
-            saved['message'] = _field(owner, 'message')
-            saved['entities'] = _field(owner, 'entities')
-            saved['caption'] = _field(mo, 'caption')
-            saved['messageText'] = _field(mo, 'messageText')
-            _set_field(owner, 'message', new_text)
-            _set_field(owner, 'entities', ents)
-            _set_field(mo, 'caption', new_text if new_text else None)
-            _set_field(mo, 'messageText', new_text)
-            return saved
-        except Exception:
-            self._crit('fp_editscope')
-            return None
-
-    def _fp_edit_restore(self, saved):
-        if not saved:
-            return
-        for key, obj, fname in (
-            ('message', saved.get('owner'), 'message'),
-            ('entities', saved.get('owner'), 'entities'),
-            ('caption', saved.get('mo'), 'caption'),
-            ('messageText', saved.get('mo'), 'messageText'),
-        ):
-            if obj is None:
-                continue
-            try:
-                _set_field(obj, fname, saved.get(key))
-            except Exception:
-                pass
 
     def _fp_album_messages(self, chat, mo):
         if chat is None or mo is None:
@@ -6513,10 +4876,7 @@ class ScrollToMediaPlugin(BasePlugin):
                     _set_field(info, 'path', p)
                     cap = ''
                     if not hide_cap:
-                        pend = self._fp_pending_text(m)
-                        if pend is not None:
-                            cap = pend
-                        elif idx == last:
+                        if idx == last:
                             cap = self._fp_text(m)
                     _set_field(info, 'caption', cap if cap else None)
                     if cap:
