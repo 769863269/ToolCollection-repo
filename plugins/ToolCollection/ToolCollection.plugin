@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.4.15'
+__version__ = '2.4.16'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -4675,42 +4675,6 @@ class ScrollToMediaPlugin(BasePlugin):
                         bx.setVisibility(8)
                     except Exception:
                         pass
-            if row is not None and st is not None and not st.get('nq_label'):
-                from android.widget import LinearLayout, TextView
-                from org.telegram.messenger import AndroidUtilities
-                from android.graphics.drawable import GradientDrawable
-                tv = TextView(row.getContext())
-                tv.setText('无引用转发')
-                tv.setTextSize(2, 14.0)
-                tv.setTypeface(None, 1)
-                tv.setTextColor(self._fp_theme(
-                    'key_windowBackgroundWhiteBlackText', -11306065))
-                tv.setGravity(17)
-                try:
-                    tv.setSingleLine(True)
-                except Exception:
-                    pass
-                try:
-                    tv.setEllipsize(None)
-                except Exception:
-                    pass
-                gd = GradientDrawable()
-                gd.setColor(self._fp_panel_gray())
-                gd.setCornerRadius(AndroidUtilities.dp(14.0))
-                try:
-                    tv.setBackground(gd)
-                except Exception:
-                    pass
-                tv.setPadding(AndroidUtilities.dp(12.0), 0,
-                              AndroidUtilities.dp(12.0), 0)
-                lp = LinearLayout.LayoutParams(-2, AndroidUtilities.dp(28.0))
-                try:
-                    lp.setMargins(AndroidUtilities.dp(4.0), 0,
-                                  AndroidUtilities.dp(2.0), 0)
-                except Exception:
-                    pass
-                row.addView(tv, lp)
-                st['nq_label'] = tv
         except Exception:
             self._crit('fp_nq_row')
 
