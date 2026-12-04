@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.4.4'
+__version__ = '2.4.5'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -4212,12 +4212,41 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             self._crit('fp_vib')
 
-    def _fp_done_tip(self, n=1):
+    def _fp_tip_mode(self):
         try:
-            if not bool(self.get_setting('forward_done_tip', True)):
-                return
+            raw = self.get_setting('forward_done_tip_mode', None)
         except Exception:
-            pass
+            raw = None
+        if raw is None:
+            try:
+                return 3 if bool(self.get_setting('forward_done_tip', True)) else 0
+            except Exception:
+                return 3
+        if isinstance(raw, str):
+            s = raw.strip()
+            if not s or u'\u5173' in s:
+                return 0
+            t = ('TOAST' in s.upper())
+            v = (u'\u9707' in s)
+            if t and v:
+                return 3
+            if t:
+                return 1
+            if v:
+                return 2
+            return 3
+        try:
+            k = int(raw)
+        except Exception:
+            k = 3
+        if k < 0 or k > 3:
+            k = 3
+        return k
+
+    def _fp_done_tip(self, n=1):
+        mode = self._fp_tip_mode()
+        if mode <= 0:
+            return
         try:
             now = time.time()
             if now - float(getattr(self, '_fp_tip_last', 0.0) or 0.0) < 1.5:
@@ -4232,11 +4261,13 @@ class ScrollToMediaPlugin(BasePlugin):
                 msg = '已转发 %d 条' % k
         except Exception:
             pass
-        try:
-            self._fp_toast(msg)
-        except Exception:
-            pass
-        self._fp_vibrate(35)
+        if mode in (1, 3):
+            try:
+                self._fp_toast(msg)
+            except Exception:
+                pass
+        if mode in (2, 3):
+            self._fp_vibrate(35)
 
     def _fp_send_count(self, alert):
         try:
@@ -8218,8 +8249,27 @@ class ScrollToMediaPlugin(BasePlugin):
             items.append(quality)
         items.append(ui_settings.Switch(key='fwd_pro', text='转发增强', default=False, on_change=self._on_flag_change))
         items.append(ui_settings.Switch(key='replace_forward', text='替换转发', default=False, on_change=self._on_flag_change))
-        items.append(ui_settings.Switch(key='forward_done_tip', text='转发成功提示（Toast + 震动）', default=True, on_change=self._on_flag_change))
+        tip = self._fp_tip_item()
+        if tip is not None:
+            items.append(tip)
         return items
+
+    def _fp_tip_item(self):
+        default = self._fp_tip_mode()
+        names = ['关闭', '仅 Toast', '仅震动', 'Toast + 震动']
+        attempts = [
+            dict(key='forward_done_tip_mode', text='转发成功提示', default=default,
+                 items=list(names), on_change=self._on_flag_change),
+            dict(key='forward_done_tip_mode', text='转发成功提示', default=default,
+                 items=list(names)),
+        ]
+        for kwargs in attempts:
+            try:
+                return ui_settings.Selector(**kwargs)
+            except Exception:
+                continue
+        self._crit('fp_tip_sel')
+        return None
 
     def _quality_item(self):
         default = self._vq_mode()
