@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.4.11'
+__version__ = '2.4.12'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -4254,6 +4254,7 @@ class ScrollToMediaPlugin(BasePlugin):
                     if nq:
                         st0['nq'] = True
                         _set_field(alert, 'hideSendersName', True)
+                        self._fp_nq_decor(alert, st0)
                     if native:
                         st0['native'] = True
                     self._fp_paint_icons(alert, st0)
@@ -4628,6 +4629,54 @@ class ScrollToMediaPlugin(BasePlugin):
         tv.setSingleLine(True)
         box.addView(tv, LinearLayout.LayoutParams(-1, -2))
         return box, iv, tv
+
+    def _fp_nq_decor(self, alert, st):
+        tv = None
+        for fn in ('titleTextView', 'titleView'):
+            try:
+                tv = _field(alert, fn)
+            except Exception:
+                tv = None
+            if tv is not None:
+                break
+        if tv is not None:
+            try:
+                tv.setText('无引用转发')
+                tv.setTextColor(self._fp_theme('key_chat_forwardPanelText', -8355712))
+            except Exception:
+                self._crit('fp_nq_title')
+        sv = None
+        try:
+            sv = _field(alert, 'searchView')
+        except Exception:
+            sv = None
+        if sv is not None:
+            try:
+                sv.setHint('搜索群组 / 频道')
+            except Exception:
+                self._crit('fp_nq_hint')
+        if st is not None:
+            try:
+                st['nq'] = True
+            except Exception:
+                pass
+        try:
+            row = None
+            if st is not None:
+                row = st.get('row')
+            if row is None:
+                frame = _field(alert, 'frameLayout')
+                row = self._fp_find(frame, 'fp_row') if frame is not None else None
+            if row is not None:
+                row.setVisibility(8)
+        except Exception:
+            self._crit('fp_nq_row')
+        try:
+            if not getattr(self, '_fp_nq_tip_done', False):
+                self._fp_nq_tip_done = True
+                self._fp_toast('无引用转发：对方看不到来源')
+        except Exception:
+            pass
 
     def _fp_build_row(self, alert, st):
         from android.widget import LinearLayout
