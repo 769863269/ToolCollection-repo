@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.4.6'
+__version__ = '2.4.7'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -3198,6 +3198,37 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             return False
 
+    def _fp_view_on(self):
+        return True
+
+    def _fp_native_pass(self):
+        try:
+            return time.time() < float(getattr(self, '_fp_native_until', 0))
+        except Exception:
+            return False
+
+    def _fp_native_forward(self, chat):
+        if chat is None:
+            return False
+        self._fp_native_until = time.time() + 1.5
+        oid = -1
+        try:
+            oid = int(getattr(self, '_fp_fwd_opt', -1))
+        except Exception:
+            oid = -1
+        if oid >= 0:
+            try:
+                chat.processSelectedOption(oid)
+                return True
+            except Exception:
+                self._crit('fp_natfwd')
+        try:
+            chat.openForward(True)
+            return True
+        except Exception:
+            self._crit('fp_natfwd2')
+        return False
+
     def _fp_fwd_words(self, chat):
         words = set(['转发', 'Forward', 'Поделиться', 'Weiterleiten', 'Reenviar',
                      'Transférer', 'Inoltra', 'Doorsturen', 'Переслать'])
@@ -3616,6 +3647,8 @@ class ScrollToMediaPlugin(BasePlugin):
             return False
 
     def _fp_view_ensure(self, layout, force=False):
+        if not self._fp_view_on():
+            return
         if layout is None or not self._fp_on():
             return
         host = self._fp_item_host(layout)
@@ -3643,6 +3676,18 @@ class ScrollToMediaPlugin(BasePlugin):
                 have.add(self._fp_item_text(host.getChildAt(i)))
             except Exception:
                 continue
+        if not force:
+            words = self._fp_fwd_words(getattr(self, '_fp_menu_chat', None))
+            has_fwd = False
+            for i in range(n):
+                try:
+                    if self._fp_item_text(host.getChildAt(i)) in words:
+                        has_fwd = True
+                        break
+                except Exception:
+                    continue
+            if not has_fwd:
+                return
         lbl = self._fp_menu_label()
         nqlbl = self._fp_nq_label()
         nlbl = self._fp_native_label()
@@ -3851,6 +3896,8 @@ class ScrollToMediaPlugin(BasePlugin):
             return False
 
     def _fp_menu_hit(self, chat, option):
+        if self._fp_native_pass():
+            return False
         try:
             v = int(option)
         except Exception:
@@ -3861,7 +3908,7 @@ class ScrollToMediaPlugin(BasePlugin):
         if v == FP_NOQUOTE_ID:
             return bool(self._fp_menu_fire(chat, False, True))
         if v == FP_NATIVE_ID:
-            return bool(self._fp_menu_fire(chat, False, False, True))
+            return bool(self._fp_native_forward(chat))
         if v != FP_OPTION_ID:
             if self._fp_replace_forward():
                 try:
@@ -4420,6 +4467,23 @@ class ScrollToMediaPlugin(BasePlugin):
     def _fp_attach(self, alert):
         if alert is None or not self._fp_on():
             return
+        if self._fp_native_pass():
+            try:
+                s = getattr(self, '_fp_native_alerts', None)
+                if s is None:
+                    s = set()
+                    self._fp_native_alerts = s
+                if len(s) > 8:
+                    s.clear()
+                s.add(int(id(alert)))
+            except Exception:
+                pass
+            return
+        try:
+            if int(id(alert)) in getattr(self, '_fp_native_alerts', ()):
+                return
+        except Exception:
+            pass
         if not self._fp_replace_forward():
             if alert is not getattr(self, '_fp_ours_alert', None):
                 return
@@ -5151,6 +5215,8 @@ class ScrollToMediaPlugin(BasePlugin):
 
     def _fp_fwd_grab(self, chat):
         if chat is None or not self._fp_on():
+            return False
+        if self._fp_native_pass():
             return False
         if not self._fp_replace_forward():
             return False
