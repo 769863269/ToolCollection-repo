@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.4.5'
+__version__ = '2.4.6'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -2890,6 +2890,41 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             return False
 
+    def _fp_probe_alerts(self):
+        out = []
+        try:
+            from java.lang import Class
+            cls = Class.forName('org.telegram.ui.Components.MessageForwardAlert')
+        except Exception:
+            return out
+        try:
+            self.log('[INFO] 检测到 MessageForwardAlert，尝试挂接')
+            for m in cls.getDeclaredMethods():
+                nm = str(m.getName())
+                try:
+                    n = len(m.getParameterTypes())
+                except Exception:
+                    continue
+                hk = None
+                if (nm == 'sendInternal' or nm.startswith('lambda$sendInternal')) and n >= 1:
+                    hk = _FpSendHook(self)
+                elif nm in ('dismiss', 'dismissInternal') and n == 0:
+                    hk = _FpDismissHook(self)
+                elif nm == 'updateSelectedCount' and n == 1:
+                    hk = _FpAttachHook(self)
+                if hk is None:
+                    continue
+                try:
+                    m.setAccessible(True)
+                except Exception:
+                    pass
+                h = self.hook_method(m, hk)
+                if h is not None:
+                    out.append(h)
+        except Exception:
+            self._crit('fp_mfa')
+        return out
+
     def _fp_ensure(self):
         if not self._fp_on():
             self._fp_uninstall()
@@ -2938,6 +2973,10 @@ class ScrollToMediaPlugin(BasePlugin):
                     self._fp_hooks.append(h)
         except Exception:
             self._crit('fp_sa')
+        try:
+            self._fp_hooks.extend(self._fp_probe_alerts())
+        except Exception:
+            pass
         self._fp_hooked = True
         self._fp_sa_hooked = bool(self._fp_hooks)
         if not self._fp_hooks:
@@ -3159,23 +3198,6 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             return False
 
-    def _fp_mo_blocked(self, mo, chat):
-        if mo is None:
-            return False
-        acc = 0
-        for src in (chat, self):
-            if src is None:
-                continue
-            try:
-                acc = int(src.getCurrentAccount())
-                break
-            except Exception:
-                continue
-        try:
-            return bool(self._fp_no_forwards(mo, acc))
-        except Exception:
-            return False
-
     def _fp_fwd_words(self, chat):
         words = set(['转发', 'Forward', 'Поделиться', 'Weiterleiten', 'Reenviar',
                      'Transférer', 'Inoltra', 'Doorsturen', 'Переслать'])
@@ -3221,7 +3243,7 @@ class ScrollToMediaPlugin(BasePlugin):
         if not self._fp_replace_forward():
             return True
         try:
-            return bool(self._fp_mo_blocked(mo, chat))
+            return int(getattr(self, '_fp_fwd_opt', -1)) < 0
         except Exception:
             return True
 
@@ -3232,6 +3254,7 @@ class ScrollToMediaPlugin(BasePlugin):
             return
         self._fp_menu_chat = chat
         self._fp_menu_mo = mo
+        self._fp_fwd_opt = -1
         try:
             from java.lang import Integer
             rid = 0
@@ -3242,7 +3265,7 @@ class ScrollToMediaPlugin(BasePlugin):
             lbl = self._fp_menu_label()
             nqlbl = self._fp_nq_label()
             nlbl = self._fp_native_label()
-            if self._fp_want_enh(chat, mo) and not self._fp_menu_has(items, lbl):
+            if not self._fp_replace_forward() and not self._fp_menu_has(items, lbl):
                 icons.add(0, Integer(rid))
                 options.add(0, Integer(FP_OPTION_ID))
                 items.add(0, lbl)
@@ -3312,7 +3335,7 @@ class ScrollToMediaPlugin(BasePlugin):
                 ic_n = 0
             for i in range(min(n, ic_n)):
                 try:
-                    if str(items.get(i)) in ('转发', 'Forward'):
+                    if str(items.get(i)) in fwd_words:
                         rid = int(icons.get(i))
                         self._fp_fwd_rid_set(rid)
                         break
@@ -3636,8 +3659,8 @@ class ScrollToMediaPlugin(BasePlugin):
                 done[k] = ts
             return
         row = self._fp_find_row(layout, 5)
-        ok = row is not None or force or self._fp_menu_recent()
-        if not ok:
+        ok = row is not None or force
+        if not ok and self._fp_menu_recent():
             subs = 0
             for i in range(n):
                 try:
@@ -5161,13 +5184,6 @@ class ScrollToMediaPlugin(BasePlugin):
             return False
         if not ok:
             return False
-        try:
-            chat.clearSelectionMode()
-        except Exception:
-            try:
-                chat.hideActionMode()
-            except Exception:
-                pass
         return True
 
     def _fp_on_edit_tap(self, alert, v):
