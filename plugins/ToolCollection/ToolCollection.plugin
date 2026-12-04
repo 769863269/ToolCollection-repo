@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.4.2'
+__version__ = '2.4.3'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -1730,30 +1730,36 @@ class _FpSendHook(MethodHook):
         self.plugin = plugin
         self.taken = {}
 
-    def _mark(self, obj, ok):
+    def _mark(self, obj, val):
         try:
             if len(self.taken) > 8:
                 self.taken = {}
-            self.taken[int(id(obj))] = bool(ok)
+            self.taken[int(id(obj))] = val
         except Exception:
             pass
 
     def before_hooked_method(self, param):
         try:
             obj = param.thisObject
+            ours = False
+            try:
+                ours = bool(self.plugin._fp_state(obj))
+            except Exception:
+                ours = False
             ok = bool(self.plugin._fp_on_send(obj, bool(param.args[0])))
-            self._mark(obj, ok)
+            self._mark(obj, (bool(ok), bool(ours)))
             if ok:
                 param.setResult(None)
         except Exception:
             pass
 
     def after_hooked_method(self, param):
-        taken = False
         try:
             obj = param.thisObject
-            taken = bool(self.taken.pop(int(id(obj)), False))
-            if not taken:
+            val = self.taken.pop(int(id(obj)), (False, False))
+            taken = bool(val[0])
+            ours = bool(val[1])
+            if not taken and ours:
                 self.plugin._fp_after_native_send(obj)
         except Exception:
             pass
@@ -4228,6 +4234,13 @@ class ScrollToMediaPlugin(BasePlugin):
                 return
         except Exception:
             pass
+        try:
+            now = time.time()
+            if now - float(getattr(self, '_fp_tip_last', 0.0) or 0.0) < 1.5:
+                return
+            self._fp_tip_last = now
+        except Exception:
+            pass
         msg = '已转发'
         try:
             k = int(n)
@@ -4241,30 +4254,20 @@ class ScrollToMediaPlugin(BasePlugin):
             pass
         self._fp_vibrate(35)
 
-    def _fp_after_native_send(self, alert):
-        if alert is None or not self._fp_on():
-            return
-        try:
-            if not self._fp_state(alert):
-                return
-        except Exception:
-            return
-        try:
-            now = time.time()
-            k = int(id(alert))
-            last = getattr(self, '_fp_native_last', None)
-            if last is not None and last[0] == k and (now - last[1]) < 3.0:
-                return
-            self._fp_native_last = (k, now)
-        except Exception:
-            pass
-        n = 0
+    def _fp_send_count(self, alert):
         try:
             msgs = _field(alert, 'sendingMessageObjects')
             n = int(msgs.size()) if msgs is not None else 0
         except Exception:
             n = 0
-        self._fp_done_tip(max(1, n))
+        return max(1, n)
+
+    def _fp_after_native_send(self, alert, n=0):
+        if alert is None or not self._fp_on():
+            return
+        if int(n or 0) <= 0:
+            n = self._fp_send_count(alert)
+        self._fp_done_tip(max(1, int(n)))
 
     def _fp_toast(self, txt):
         try:
@@ -5706,6 +5709,7 @@ class ScrollToMediaPlugin(BasePlugin):
             return False
         if st.get('native'):
             self._fp_dbg_tip('路径: 原版转发，放行原生发送')
+            self._fp_done_tip(self._fp_send_count(alert))
             return False
         acc0 = self._fp_acc_of(alert)
         try:
@@ -5730,10 +5734,12 @@ class ScrollToMediaPlugin(BasePlugin):
             if takeover:
                 return self._fp_send_edited(alert, with_sound)
             self._fp_dbg_tip('路径: 原版转发，放行原生发送（%d 条无需改写）' % count)
+            self._fp_done_tip(count)
             return False
         mo0 = self._fp_editable(alert)
         if mo0 is None:
             self._fp_dbg_tip('路径: 原版转发，放行原生发送（取不到消息）')
+            self._fp_done_tip(1)
             return False
         pend0 = self._fp_pending_text(mo0)
         if pend0 is not None:
@@ -5743,6 +5749,7 @@ class ScrollToMediaPlugin(BasePlugin):
         if nf0:
             return self._fp_send_copy_safe(alert, mo0, None, with_sound)
         self._fp_dbg_tip('路径: 原版转发，放行原生发送')
+        self._fp_done_tip(1)
         return False
 
     def _fp_send_copy_safe(self, alert, mo, text, with_sound):
