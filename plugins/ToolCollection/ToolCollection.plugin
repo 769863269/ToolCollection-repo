@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.4.20'
+__version__ = '2.4.21'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -2562,13 +2562,29 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             return False
 
+    def _fp_view_retry(self, layout, tag):
+        # 弹窗子项晚于勾子填充时的有限重试（60ms × 5，按 tag 计数）
+        try:
+            r = getattr(self, '_fp_vr', None)
+            if r is None:
+                r = {}
+                self._fp_vr = r
+            retry = int(r.get(tag, 0))
+            r[tag] = retry + 1
+            if retry < 5:
+                from android_utils import R
+                layout.postDelayed(R(lambda: self._fp_view_ensure(layout)), 60)
+        except Exception:
+            pass
+
     def _fp_view_ensure(self, layout, force=False):
         if not self._fp_view_on():
             return
         if layout is None or not self._fp_on():
             return
-        # 只允许在「点消息弹出的菜单」上下文注入；三点菜单走 createMenu，
-        # 会把 _fp_menu_mo 清空，force=True 也不能再绕过这道门。
+        # 只允许在「点消息弹出的菜单」上下文注入。两层门：
+        # ① 必须有消息上下文（mo）且 2s 内新鲜；② 弹窗里必须真的有原生「转发」项
+        #    （下面 has_fwd）——三点菜单没有这一项，force=True 也绕不过。
         mo = getattr(self, '_fp_menu_mo', None)
         mts = getattr(self, '_fp_menu_mo_ts', 0)
         if mo is None or not mts:
@@ -2596,6 +2612,8 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             return
         if n <= 0:
+            if force:
+                self._fp_view_retry(layout, '%s:empty' % k)
             return
         have = set()
         for i in range(n):
@@ -2607,28 +2625,9 @@ class ScrollToMediaPlugin(BasePlugin):
         # 这是比时间窗更可靠的分辨方式；force（ActionRow 路径）同样受它约束，
         # 只是改成重试等待弹窗子项填充完成。
         words = self._fp_fwd_words(getattr(self, '_fp_menu_chat', None))
-        has_fwd = False
-        for i in range(n):
-            try:
-                if self._fp_item_text(host.getChildAt(i)) in words:
-                    has_fwd = True
-                    break
-            except Exception:
-                continue
-        if not has_fwd:
+        if not (have & words):
             if force:
-                r = getattr(self, '_fp_vr', None)
-                if r is None:
-                    r = {}
-                    self._fp_vr = r
-                retry = r.get(k, 0)
-                r[k] = retry + 1
-                if retry < 4:
-                    try:
-                        from android_utils import R
-                        layout.postDelayed(R(lambda: self._fp_view_ensure(layout)), 60)
-                    except Exception:
-                        pass
+                self._fp_view_retry(layout, k)
             return
         lbl = self._fp_menu_label()
         nqlbl = self._fp_nq_label()
