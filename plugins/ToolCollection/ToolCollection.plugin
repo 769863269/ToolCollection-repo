@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.4.21'
+__version__ = '2.5.0'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -1763,11 +1763,29 @@ class ScrollToMediaPlugin(BasePlugin):
         baseline = top + padv - asc
         return (now, cn, msg, doc, img, lkey, left, top, bw, bh, lines, r, pad, baseline, line_h, base * kk)
 
-    def _fp_on(self):
+    def _fp_mode(self):
+        # 0=关闭 1=仅菜单 2=全面替换；旧键 fwd_pro/replace_forward 自动迁移
         try:
-            return bool(self.get_setting('fwd_pro', False))
+            raw = self.get_setting('forward_mode', None)
         except Exception:
-            return False
+            raw = None
+        if raw is None:
+            try:
+                if bool(self.get_setting('replace_forward', False)):
+                    return 2
+                if bool(self.get_setting('fwd_pro', False)):
+                    return 1
+            except Exception:
+                pass
+            return 0
+        try:
+            m = int(raw)
+        except Exception:
+            m = 0
+        return m if 0 <= m <= 2 else 0
+
+    def _fp_on(self):
+        return self._fp_mode() >= 1
 
     def _fp_probe_alerts(self):
         out = []
@@ -2071,10 +2089,7 @@ class ScrollToMediaPlugin(BasePlugin):
         return 0
 
     def _fp_replace_forward(self):
-        try:
-            return bool(self.get_setting('replace_forward', False))
-        except Exception:
-            return False
+        return self._fp_mode() >= 2
 
     def _fp_view_on(self):
         return True
@@ -2920,6 +2935,42 @@ class ScrollToMediaPlugin(BasePlugin):
             self._crit('fp_menu_open')
             return False
 
+    def _fp_chip_mem(self):
+        out = {'cap': False, 'nq': False, 'silent': False}
+        try:
+            raw = self.get_setting('fp_chip_mem', None)
+        except Exception:
+            raw = None
+        if not raw or not isinstance(raw, str):
+            return out
+        for part in raw.split(','):
+            k, _, v = part.partition('=')
+            if k in out:
+                out[k] = (v == '1')
+        return out
+
+    def _fp_chip_save(self, st):
+        if st is None:
+            return
+        try:
+            if not bool(self.get_setting('fp_chip_last', True)):
+                return
+        except Exception:
+            return
+        txt = 'cap=%d,nq=%d,silent=%d' % (
+            1 if st.get('cap') else 0,
+            1 if st.get('nq') else 0,
+            1 if st.get('silent') else 0)
+        try:
+            self.set_setting('fp_chip_mem', txt, reload_settings=False)
+            return
+        except Exception:
+            pass
+        try:
+            self.set_setting('fp_chip_mem', txt)
+        except Exception:
+            pass
+
     def _fp_state(self, alert, create=False):
         st = getattr(self, '_fp_states', None)
         if st is None:
@@ -2944,8 +2995,9 @@ class ScrollToMediaPlugin(BasePlugin):
             else:
                 v['ts'] = time.time()
         if v is None and create:
-            v = {'cap': False, 'silent': False, 'nq': False, 'obj': alert,
-                 'ts': time.time()}
+            mem = self._fp_chip_mem()
+            v = {'cap': mem['cap'], 'silent': mem['silent'], 'nq': mem['nq'],
+                 'obj': alert, 'ts': time.time()}
             st[k] = v
             if len(st) > 8:
                 for kk in list(st.keys())[:-8]:
@@ -3293,6 +3345,30 @@ class ScrollToMediaPlugin(BasePlugin):
         if mode in (2, 3):
             self._fp_vibrate(35)
 
+    def _fp_alert_has_media(self, alert):
+        try:
+            msgs = _field(alert, 'sendingMessageObjects')
+        except Exception:
+            msgs = None
+        if msgs is None:
+            return True
+        try:
+            n = int(msgs.size())
+        except Exception:
+            return True
+        for i in range(n):
+            try:
+                mo = msgs.get(i)
+            except Exception:
+                continue
+            try:
+                k, md = self._fp_media(mo)
+            except Exception:
+                return True
+            if k is not None or md is not None:
+                return True
+        return False
+
     def _fp_send_count(self, alert):
         try:
             msgs = _field(alert, 'sendingMessageObjects')
@@ -3525,10 +3601,10 @@ class ScrollToMediaPlugin(BasePlugin):
         box.setOrientation(1)
         box.setGravity(17)
         iv = self._fp_icon(ctx, names, gray)
-        box.addView(iv, LinearLayout.LayoutParams(-1, dp(18.0)))
+        box.addView(iv, LinearLayout.LayoutParams(-1, dp(20.0)))
         tv = TextView(ctx)
         tv.setText(label)
-        tv.setTextSize(2, 9.0)
+        tv.setTextSize(2, 10.0)
         tv.setGravity(17)
         tv.setTextColor(gray)
         tv.setSingleLine(True)
@@ -3620,7 +3696,7 @@ class ScrollToMediaPlugin(BasePlugin):
             self._crit('fp_svmv')
         if not moved:
             try:
-                row.addView(sv, LinearLayout.LayoutParams(0, dp(40.0), 1.0))
+                row.addView(sv, LinearLayout.LayoutParams(0, dp(44.0), 1.0))
                 moved = True
             except Exception:
                 self._crit('fp_svmv2')
@@ -3631,20 +3707,27 @@ class ScrollToMediaPlugin(BasePlugin):
         bx_sil, ic_sil, tv_sil = self._fp_chip(
             ctx, ('input_notify_off', 'msg_mute'), '静默', gray)
         bx_cap.setOnClickListener(_FpClick(lambda v: self._fp_flip_cap(alert)))
+        try:
+            if not self._fp_alert_has_media(alert):
+                bx_cap.setOnClickListener(_FpClick(lambda v: self._fp_tip('cap_na')))
+                bx_cap.setAlpha(0.38)
+                tv_cap.setAlpha(0.38)
+        except Exception:
+            pass
         bx_nq.setOnClickListener(_FpClick(lambda v: self._fp_flip_nq(alert)))
         bx_sil.setOnClickListener(_FpClick(lambda v: self._fp_flip_sil(alert)))
         bx_cap.setOnLongClickListener(_FpLongClick(lambda v: self._fp_tip('cap')))
         bx_nq.setOnLongClickListener(_FpLongClick(lambda v: self._fp_tip('nq')))
         bx_sil.setOnLongClickListener(_FpLongClick(lambda v: self._fp_tip('sil')))
         for bx in (bx_cap, bx_nq, bx_sil):
-            row.addView(bx, LinearLayout.LayoutParams(dp(46.0), dp(40.0)))
+            row.addView(bx, LinearLayout.LayoutParams(dp(52.0), dp(44.0)))
         st['bx_cap'] = bx_cap
         st['bx_nq'] = bx_nq
         st['bx_sil'] = bx_sil
         grav = int(jclass('android.view.Gravity').TOP) | int(jclass('android.view.Gravity').LEFT)
         try:
             frame.addView(row, LayoutHelper.createFrame(
-                -1, 40.0, grav, 11.0, 7.0, 11.0, 0.0))
+                -1, 44.0, grav, 8.0, 5.0, 8.0, 0.0))
         except Exception:
             self._crit('fp_row2')
             return
@@ -3660,6 +3743,16 @@ class ScrollToMediaPlugin(BasePlugin):
         st['tv_nq'] = tv_nq
         st['tv_sil'] = tv_sil
         self._fp_paint_icons(alert, st)
+        try:
+            if not bool(self.get_setting('fp_hint_seen', False)):
+                self.set_setting('fp_hint_seen', True, reload_settings=False)
+                from android.widget import Toast
+                from org.telegram.messenger import ApplicationLoader
+                Toast.makeText(ApplicationLoader.applicationContext,
+                               '点图标切换：隐藏说明 / 无引用 / 静默；长按图标看说明',
+                               Toast.LENGTH_LONG).show()
+        except Exception:
+            pass
         if st.get('native') or st.get('nq') or bool(_field(alert, 'hideSendersName')):
             for bx in (bx_cap, bx_nq, bx_sil):
                 try:
@@ -3936,7 +4029,7 @@ class ScrollToMediaPlugin(BasePlugin):
             self._crit('fp_fold_row')
             return
         grav = int(jclass('android.view.Gravity').TOP) | int(jclass('android.view.Gravity').LEFT)
-        lp0 = LayoutHelper.createFrame(-1, 39.0, grav, 0.0, 51.0, 0.0, 0.0)
+        lp0 = LayoutHelper.createFrame(-1, 39.0, grav, 0.0, 53.0, 0.0, 0.0)
         self._fp_purge(frame, 'fp_fold')
         try:
             frame.addView(hsv, lp0)
@@ -4306,6 +4399,8 @@ class ScrollToMediaPlugin(BasePlugin):
             msg = '隐藏说明：转发时不带原消息的说明文字'
         elif kind == 'nq':
             msg = '无引用：不显示「转发自 某某」的来源行'
+        elif kind == 'cap_na':
+            msg = '纯文字消息没有可隐藏的说明文字'
         else:
             msg = '静默：消息照常送达，只是不响铃、不弹通知'
         try:
@@ -4323,6 +4418,7 @@ class ScrollToMediaPlugin(BasePlugin):
         if field:
             _set_field(alert, field, bool(st[key]))
         self._fp_paint_icons(alert, st)
+        self._fp_chip_save(st)
 
     def _fp_flip_sil(self, alert):
         self._fp_flip(alert, 'silent')
@@ -6755,22 +6851,47 @@ class ScrollToMediaPlugin(BasePlugin):
         items = [
             ui_settings.Text(text='按钮显示/隐藏', icon='msg_list', create_sub_fragment=self._chat_page_settings),
             ui_settings.Text(text='聊天文件夹', icon='msg_list', create_sub_fragment=self._folder_settings_page),
-            ui_settings.Header(text='其他功能'),
-            ui_settings.Switch(key='scroll_to_media', text='自动跳转最后查看的媒体位置', default=False, on_change=self._on_flag_change),
-            ui_settings.Switch(key='filename_wrap', text='文件名完整显示', default=False, on_change=self._on_flag_change),
-            ui_settings.Switch(key='video_size_in_group', text='视频信息胶囊', default=False, on_change=self._on_flag_change),
-            ui_settings.Switch(key='anti_spoiler', text='自动展开剧透内容', default=False, on_change=self._on_flag_change),
-            ui_settings.Switch(key='remove_flag_secure', text='移除截屏/录屏限制', default=False, on_change=self._on_flag_change),
+            ui_settings.Header(text='转发增强'),
         ]
-        quality = self._quality_item()
-        if quality is not None:
-            items.append(quality)
-        items.append(ui_settings.Switch(key='fwd_pro', text='转发增强', default=False, on_change=self._on_flag_change))
-        items.append(ui_settings.Switch(key='replace_forward', text='替换转发', default=False, on_change=self._on_flag_change))
+        mode = self._fp_mode_item()
+        if mode is not None:
+            items.append(mode)
+        else:
+            items.append(ui_settings.Switch(key='fwd_pro', text='转发增强（仅菜单）',
+                                            default=False, on_change=self._on_flag_change))
+            items.append(ui_settings.Switch(key='replace_forward', text='替换转发（全面替换）',
+                                            default=False, on_change=self._on_flag_change))
         tip = self._fp_tip_item()
         if tip is not None:
             items.append(tip)
+        items.append(ui_settings.Switch(key='fp_chip_last', text='记住面板开关状态',
+                                        default=True, on_change=self._on_flag_change))
+        items.append(ui_settings.Header(text='聊天与媒体'))
+        items.append(ui_settings.Switch(key='scroll_to_media', text='自动跳转最后查看的媒体位置', default=False, on_change=self._on_flag_change))
+        items.append(ui_settings.Switch(key='filename_wrap', text='文件名完整显示', default=False, on_change=self._on_flag_change))
+        items.append(ui_settings.Switch(key='video_size_in_group', text='视频信息胶囊', default=False, on_change=self._on_flag_change))
+        quality = self._quality_item()
+        if quality is not None:
+            items.append(quality)
+        items.append(ui_settings.Header(text='隐私与其它'))
+        items.append(ui_settings.Switch(key='anti_spoiler', text='自动展开剧透内容', default=False, on_change=self._on_flag_change))
+        items.append(ui_settings.Switch(key='remove_flag_secure', text='移除截屏/录屏限制', default=False, on_change=self._on_flag_change))
         return items
+
+    def _fp_mode_item(self):
+        default = self._fp_mode()
+        names = ['关闭', '仅菜单', '全面替换']
+        attempts = [
+            dict(key='forward_mode', text='转发增强', default=default, items=list(names),
+                 on_change=self._on_flag_change),
+            dict(key='forward_mode', text='转发增强', default=default, items=list(names)),
+        ]
+        for kwargs in attempts:
+            try:
+                return ui_settings.Selector(**kwargs)
+            except Exception:
+                continue
+        return None
 
     def _fp_tip_item(self):
         default = self._fp_tip_mode()
