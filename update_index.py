@@ -22,7 +22,7 @@ INDEX = os.path.join(REPO, 'extera-plugins.json')
 
 # ↓ 第一次发布前把这两行改成你的信息
 REPO_NAME = 'ToolCollection 插件仓库'
-REPO_DESC = '实用功能插件：转发增强（原版/无引用/静默/编辑直发）、视频画质、滚动到媒体等。'
+REPO_DESC = '实用功能插件：转发增强（原版/无引用/静默）、视频画质、滚动到媒体等。'
 REPO_AUTHOR = '@Norden9527'
 REPO_HOME = 'https://github.com/769863269/ToolCollection-repo'
 

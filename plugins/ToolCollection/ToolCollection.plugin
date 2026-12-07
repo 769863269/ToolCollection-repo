@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.4.19'
+__version__ = '2.4.20'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -768,10 +768,6 @@ class _FpCreateMenuHook(MethodHook):
         try:
             self.plugin._fp_menu_chat = param.thisObject
             self.plugin._fp_menu_ts = time.time()
-            # 三点菜单不是消息菜单：立刻让「消息菜单上下文」失效，
-            # 阻止 _fp_row_inject(force=True) 的视图注入越过 has_fwd 门。
-            self.plugin._fp_menu_mo = None
-            self.plugin._fp_menu_mo_ts = 0.0
         except Exception:
             pass
 
@@ -1879,6 +1875,7 @@ class ScrollToMediaPlugin(BasePlugin):
         self._fp_states = {}
         self._fp_menu_chat = None
         self._fp_menu_mo = None
+        self._fp_menu_mo_ts = 0.0
         self._fp_chat_ref = None
         self._fp_vdone = {}
         self._fp_vr = {}
@@ -2606,18 +2603,33 @@ class ScrollToMediaPlugin(BasePlugin):
                 have.add(self._fp_item_text(host.getChildAt(i)))
             except Exception:
                 continue
-        if not force:
-            words = self._fp_fwd_words(getattr(self, '_fp_menu_chat', None))
-            has_fwd = False
-            for i in range(n):
-                try:
-                    if self._fp_item_text(host.getChildAt(i)) in words:
-                        has_fwd = True
-                        break
-                except Exception:
-                    continue
-            if not has_fwd:
-                return
+        # 硬门：弹窗里必须真的有原生「转发」项。消息菜单有、三点菜单没有，
+        # 这是比时间窗更可靠的分辨方式；force（ActionRow 路径）同样受它约束，
+        # 只是改成重试等待弹窗子项填充完成。
+        words = self._fp_fwd_words(getattr(self, '_fp_menu_chat', None))
+        has_fwd = False
+        for i in range(n):
+            try:
+                if self._fp_item_text(host.getChildAt(i)) in words:
+                    has_fwd = True
+                    break
+            except Exception:
+                continue
+        if not has_fwd:
+            if force:
+                r = getattr(self, '_fp_vr', None)
+                if r is None:
+                    r = {}
+                    self._fp_vr = r
+                retry = r.get(k, 0)
+                r[k] = retry + 1
+                if retry < 4:
+                    try:
+                        from android_utils import R
+                        layout.postDelayed(R(lambda: self._fp_view_ensure(layout)), 60)
+                    except Exception:
+                        pass
+            return
         lbl = self._fp_menu_label()
         nqlbl = self._fp_nq_label()
         nlbl = self._fp_native_label()
@@ -4369,7 +4381,7 @@ class ScrollToMediaPlugin(BasePlugin):
         nf0 = self._fp_force_upload(mo0, md0, acc0)
         if nf0:
             return self._fp_send_copy_safe(alert, mo0, None, with_sound)
-        if st.get('nq'):
+        if st.get('nq') or st.get('silent'):
             return self._fp_send_copy_safe(alert, mo0, None, with_sound)
         self._fp_done_tip(1)
         return False
@@ -4408,7 +4420,7 @@ class ScrollToMediaPlugin(BasePlugin):
         path = None
         if kind is not None:
             path = self._fp_path_of(mo, media, acc)
-        hide_cap = bool(st.get('cap')) if st is not None else False
+        hide_cap = (bool(st.get('cap')) and kind is not None) if st is not None else False
         if text is None and not hide_cap:
             if kind is None:
                 caption = self._fp_text(mo)
