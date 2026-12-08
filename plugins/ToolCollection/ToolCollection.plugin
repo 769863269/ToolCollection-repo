@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.6.0'
+__version__ = '2.6.1'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -587,7 +587,7 @@ class _JfDismissHook(MethodHook):
 
     def after_hooked_method(self, param):
         try:
-            self.plugin._jf_after_dismiss()
+            self.plugin._jf_after_dismiss(param.thisObject)
         except Exception:
             pass
 
@@ -826,42 +826,34 @@ class _FpLongClick(dynamic_proxy(jclass('android.view.View$OnLongClickListener')
 
 
 class _JfPushResp(dynamic_proxy(jclass('org.telegram.tgnet.RequestDelegate'))):
-    def __init__(self, plugin, fid):
+    def __init__(self, plugin, fid, account, pending):
         super().__init__()
         self.plugin = plugin
         self.fid = fid
+        self.account = account
+        self.pending = pending
+        self.epoch = getattr(plugin, '_jf_epoch', 0)
 
     def run(self, response, error):
-        try:
-            if error is None:
-                self.plugin.log('[JF] push %d ok' % self.fid)
-                return
-            t = '?'
-            try:
-                t = str(error.text)
-            except Exception:
-                pass
-            self.plugin.log('[JF] push %d err=%s' % (self.fid, t))
-        except Exception:
-            pass
-
-
+        self.plugin._jf_dispatch(lambda: self.plugin._jf_push_done(
+            self.fid, self.account, self.pending, response, error), self.epoch)
 class _JfFilterResp(dynamic_proxy(jclass('org.telegram.tgnet.RequestDelegate'))):
 
-    def __init__(self, plugin, tid, did, op, account):
+    def __init__(self, plugin, tid, did, op, account, generation, token):
         super().__init__()
         self.plugin = plugin
         self.tid = tid
         self.did = did
         self.op = op
         self.account = account
+        self.generation = generation
+        self.token = token
+        self.epoch = getattr(plugin, '_jf_epoch', 0)
 
     def run(self, response, error):
-        try:
-            self.plugin._jf_filter_verify_done(self.tid, self.did, self.op, self.account, response, error)
-        except Exception:
-            pass
-
+        self.plugin._jf_dispatch(lambda: self.plugin._jf_filter_verify_done(
+            self.tid, self.did, self.op, self.account, response, error,
+            self.generation, self.token), self.epoch)
 class _JfJoinResp(dynamic_proxy(jclass('org.telegram.tgnet.RequestDelegate'))):
 
     def __init__(self, plugin, delegate, account, chat_id):
@@ -951,6 +943,7 @@ class ScrollToMediaPlugin(BasePlugin):
         self._jf_state = None
         self._jf_last = {}
         self._jf_epoch = 0
+        self._jf_seq = 0
         self._jf_pending = {}
         self._jf_inflight = {}
         self._jf_verify_wait = {}
@@ -5326,6 +5319,7 @@ class ScrollToMediaPlugin(BasePlugin):
         self._jf_rbk = {}
         self._jf_rtr = {}
         self._jf_ops = {}
+        self._jf_seq = 0
         self._jf_psched = False
         self._jf_sheet = None
         self._jf_arch_sheet = None
@@ -5511,6 +5505,7 @@ class ScrollToMediaPlugin(BasePlugin):
             self._jf_sheet = sheet
             pre = bool(self.get_setting('join_folder_archive_default', False)) and self._jf_archive_on()
             self._jf_arch_default_on = pre
+            self._jf_arch_sheet = sheet
             if pre:
                 self._jf_arch_pending = (did, account)
             sheet.setDelegate(_JfSheetDelegate(self))
@@ -5698,6 +5693,18 @@ class ScrollToMediaPlugin(BasePlugin):
         if getattr(self, '_jf_cell_busy', False):
             return
         try:
+            sheet = getattr(self, '_jf_arch_sheet', None)
+            root = sheet.getWindow().getDecorView() if sheet is not None else None
+            parent = cell
+            for _ in range(24):
+                if parent is None or parent == root:
+                    break
+                parent = parent.getParent()
+            if root is None or parent != root:
+                return
+        except Exception:
+            return
+        try:
             tv = _field(cell, 'textView')
             if tv is None:
                 self._crit('jf_cell_tv')
@@ -5764,17 +5771,34 @@ class ScrollToMediaPlugin(BasePlugin):
         self._jf_dismiss_hooked = bool(self._jf_dismiss_hooks)
         self.log('[JF] dismiss hooks=%d' % len(self._jf_dismiss_hooks))
 
-    def _jf_after_dismiss(self):
+    def _jf_after_dismiss(self, sheet):
+        if sheet != getattr(self, '_jf_arch_sheet', None):
+            return
         pend = getattr(self, '_jf_arch_pending', None)
+        self._jf_arch_pending = None
+        self._jf_arch_sheet = None
+        if sheet == getattr(self, '_jf_sheet', None):
+            self._jf_sheet = None
+            self._jf_state = None
         if pend is not None:
-            self._jf_arch_pending = None
             try:
                 did, account = pend
                 self._jf_post(lambda: self._jf_archive_did(did, account, True), None)
-                self.log('[JF] archdef did=%d' % did)
             except Exception:
                 self._crit('jf_arch_default')
 
+    def _jf_sheet_account(self, sheet):
+        frag = self._jf_get(sheet, 'fragment')
+        value = self._jf_get(frag, 'currentAccount') if frag is not None else None
+        if value is None:
+            value = self._jf_get(sheet, 'currentAccount')
+        if value is None and sheet == getattr(self, '_jf_sheet', None):
+            state = getattr(self, '_jf_state', None)
+            if state is not None:
+                value = state[1]
+        if value is None:
+            raise ValueError('folder sheet account unavailable')
+        return int(value)
     def _jf_dispatch(self, fn, epoch):
         if getattr(self, '_unloaded', False) or epoch != getattr(self, '_jf_epoch', 0):
             return
@@ -5886,9 +5910,11 @@ class ScrollToMediaPlugin(BasePlugin):
             return True
 
     def _jf_sheet_archive(self, sheet, on=True):
-        self._jf_state = None
-        self._jf_arch_pending = None
-        account = self._jf_account()
+        account = self._jf_sheet_account(sheet)
+        if sheet == getattr(self, '_jf_arch_sheet', None):
+            self._jf_arch_pending = None
+        if sheet == getattr(self, '_jf_sheet', None):
+            self._jf_state = None
         frag = None
         try:
             frag = self._jf_get(sheet, 'fragment')
@@ -5908,7 +5934,6 @@ class ScrollToMediaPlugin(BasePlugin):
         for i, did in enumerate(ids):
             self._jf_post(lambda _d=did: self._jf_archive_did(_d, account, on), frag, 250 + i * 600)
         self.log('[JF] arch%d n=%d' % (1 if on else 0, len(ids)))
-
     def _jf_val(self, v):
         try:
             return int(v)
@@ -5972,7 +5997,7 @@ class ScrollToMediaPlugin(BasePlugin):
             if not self._jf_limit(frag, filt, [did]):
                 return
             try:
-                self._jf_purge_all(self._jf_one_did(did) or did, account)
+                self._jf_purge_all(self._jf_one_did(did, account) or did, account)
             except Exception:
                 pass
             self._jf_post(lambda: self._jf_apply(did, filt, account, frag), frag)
@@ -6199,11 +6224,11 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             self._jf_err('newfolder')
 
-    def _jf_one_did(self, did):
+    def _jf_one_did(self, did, account):
         try:
             from java import jlong
             from org.telegram.messenger import MessagesController
-            mc = MessagesController.getInstance(self._jf_account())
+            mc = MessagesController.getInstance(account)
         except Exception:
             return did
         cands = [did]
@@ -6391,7 +6416,7 @@ class ScrollToMediaPlugin(BasePlugin):
                         pin = int(pd.valueAt(i))
             except Exception:
                 pin = None
-            return {'al': al_had, 'ns': ns_had, 'pin': pin, 'frag': frag}
+            return {'al': al_had, 'ns': ns_had, 'pin': pin}
         except Exception:
             return None
 
@@ -6407,15 +6432,25 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             pass
 
-    def _jf_rbk_pop(self, key):
-        try:
-            d = getattr(self, '_jf_rbk', None)
-            if d is None:
-                return None
-            return d.pop(key, None)
-        except Exception:
+    def _jf_key(self, tid, did, account, generation=None):
+        base = (int(account), int(tid), int(did))
+        active = getattr(self, '_jf_ops', {}).get(base)
+        if generation is None:
+            generation = active
+        if generation is None or generation != active:
             return None
+        return base + (generation,)
 
+    def _jf_rbk_pop(self, key):
+        if key is None:
+            return None
+        snap = getattr(self, '_jf_rbk', {}).pop(key, None)
+        getattr(self, '_jf_rtr', {}).pop(key, None)
+        getattr(self, '_jf_verify_wait', {}).pop(key, None)
+        ops = getattr(self, '_jf_ops', {})
+        if ops.get(key[:3]) == key[3]:
+            ops.pop(key[:3], None)
+        return snap
     def _jf_sheet_sync(self):
         try:
             sheet = getattr(self, '_jf_sheet', None)
@@ -6429,9 +6464,9 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             pass
 
-    def _jf_rollback(self, tid, did, account, why):
+    def _jf_rollback(self, tid, did, account, why, generation=None):
         try:
-            snap = self._jf_rbk_pop((tid, did))
+            snap = self._jf_rbk_pop(self._jf_key(tid, did, account, generation))
             if snap is None:
                 return
             filt = self._jf_filter_by_id(account, tid)
@@ -6462,22 +6497,31 @@ class ScrollToMediaPlugin(BasePlugin):
                         pd.put(jlong(did), jint(int(pin)))
                 except Exception:
                     self._crit('jf_pinrbk')
+            try:
+                from org.telegram.messenger import MessagesController, MessagesStorage
+                MessagesController.getInstance(account).onFilterUpdate(filt)
+                MessagesStorage.getInstance(account).saveDialogFilter(filt, False, True)
+            except Exception:
+                self._jf_err('rollback-store')
             self.log('[JF] rollback id=%d did=%d why=%s' % (tid, did, why))
             self._jf_sheet_sync()
             self._jf_reload(account)
             self._fp_toast('文件夹未保存成功（%s），已还原' % why)
         except Exception:
             self._jf_err('rollback')
-
     def _jf_reload(self, account):
         try:
-            if getattr(self, '_jf_rload', False):
+            pending = getattr(self, '_jf_rload', None)
+            if pending is None:
+                pending = set()
+                self._jf_rload = pending
+            account = int(account)
+            if account in pending:
                 return
-            self._jf_rload = True
-            from org.telegram.messenger import AndroidUtilities
+            pending.add(account)
 
             def run():
-                self._jf_rload = False
+                pending.discard(account)
                 ok = False
                 try:
                     from org.telegram.messenger import MessagesController
@@ -6497,27 +6541,22 @@ class ScrollToMediaPlugin(BasePlugin):
                 except Exception:
                     self._jf_err('reload')
 
-            AndroidUtilities.runOnUIThread(_JfRunner(self, run), 700)
+            self._jf_post(run, None, 700)
         except Exception:
             self._jf_err('reloadsched')
-
-    def _jf_retry(self, tid, did, op, account, why):
-        try:
-            d = getattr(self, '_jf_rtr', None)
-            if d is None:
-                d = {}
-                self._jf_rtr = d
-            k = (tid, did)
-            n = int(d.get(k, 0))
-            if n < 1:
-                d[k] = n + 1
-                self._jf_post(lambda: self._jf_filter_verify(tid, did, op, account), None, 3000)
-                return
-            d.pop(k, None)
-            self._jf_rollback(tid, did, account, why)
-        except Exception:
-            self._jf_err('retry')
-
+    def _jf_retry(self, tid, did, op, account, why, generation=None):
+        key = self._jf_key(tid, did, account, generation)
+        if key is None:
+            return
+        retries = getattr(self, '_jf_rtr', None)
+        if retries is None:
+            retries = {}
+            self._jf_rtr = retries
+        if int(retries.get(key, 0)) < 1:
+            retries[key] = 1
+            self._jf_post(lambda: self._jf_filter_verify(tid, did, op, account, key[3]), None, 3000)
+            return
+        self._jf_rollback(tid, did, account, why, key[3])
     def _jf_member(self, did, filt, account, want, frag=None):
         try:
             from java.lang import Long as JLong
@@ -6531,7 +6570,24 @@ class ScrollToMediaPlugin(BasePlugin):
                 latest = self._jf_filter_by_id(account, tid)
                 if latest is not None:
                     filt = latest
-            self._jf_rbk_put((tid, did), self._jf_snap(filt, did, frag))
+            if tid <= 0 or getattr(self, '_unloaded', False):
+                return
+            base = (int(account), tid, int(did))
+            old_key = self._jf_key(tid, did, account)
+            snap = self._jf_rbk_pop(old_key) if old_key is not None else None
+            if snap is None:
+                snap = self._jf_snap(filt, did)
+            if snap is None:
+                return
+            self._jf_seq = int(getattr(self, '_jf_seq', 0)) + 1
+            generation = self._jf_seq
+            ops = getattr(self, '_jf_ops', None)
+            if ops is None:
+                ops = {}
+                self._jf_ops = ops
+            ops[base] = generation
+            key = base + (generation,)
+            self._jf_rbk_put(key, snap)
             self._jf_purge(filt, did, True, bool(want))
             hit = self._jf_rule_hit(filt, did, account)
             op = None
@@ -6562,25 +6618,24 @@ class ScrollToMediaPlugin(BasePlugin):
                 nb = int(b2.size()) if b2 is not None else -1
             except Exception:
                 nb = -1
-            self._jf_push(filt)
-            if op is not None and tid > 0:
-                self._jf_post(lambda: self._jf_filter_verify(tid, did, op, account), None, 4500)
-            else:
-                self._jf_rbk_pop((tid, did))
+            expected = (self._jf_has(self._jf_get(filt, 'alwaysShow'), did),
+                        self._jf_has(self._jf_get(filt, 'neverShow'), did))
+            snap['expected'] = expected
+            self._jf_push(filt, account)
+            self._jf_post(lambda: self._jf_filter_verify(
+                tid, did, expected, account, generation), None, 60000)
             self.log('[JF] set id=%d did=%d want=%d hit=%d al=%d ns=%d' % (
                 tid, did, 1 if want else 0, 1 if hit else 0, na, nb))
         except Exception:
             self._jf_err('member')
-
     def _jf_unpick(self, did, filt, account, frag):
         try:
-            real = self._jf_one_did(did)
+            real = self._jf_one_did(did, account)
             if real is None:
                 real = did
             self._jf_member(real, filt, account, False, frag)
         except Exception:
             self._jf_err('unpick')
-
     def _jf_peer_ok(self, ip):
         if ip is None:
             return False
@@ -6605,91 +6660,89 @@ class ScrollToMediaPlugin(BasePlugin):
                 continue
         return False
 
-    def _jf_filter_verify(self, tid, did, op, account):
+    def _jf_filter_verify(self, tid, did, op, account, generation=None):
+        if getattr(self, '_unloaded', False):
+            return
+        key = self._jf_key(tid, did, account, generation)
+        if key is None:
+            return
+        queue_key = (int(account), int(tid))
+        if (queue_key in getattr(self, '_jf_inflight', {}) or
+                queue_key in getattr(self, '_jf_pending', {})):
+            self._jf_post(lambda: self._jf_filter_verify(
+                tid, did, op, account, key[3]), None, 1000)
+            return
+        waiting = getattr(self, '_jf_verify_wait', None)
+        if waiting is None:
+            waiting = {}
+            self._jf_verify_wait = waiting
+        if key in waiting:
+            return
+        token = object()
+        waiting[key] = token
         try:
             from java import jclass as _jc
             from org.telegram.tgnet import ConnectionsManager
             req = _jc('org.telegram.tgnet.TLRPC$TL_messages_getDialogFilters')()
             ConnectionsManager.getInstance(account).sendRequest(
-                req, _JfFilterResp(self, tid, did, op, account))
+                req, _JfFilterResp(self, tid, did, op, account, key[3], token))
+            self._jf_post(lambda: self._jf_verify_timeout(
+                key, op, token), None, 15000)
         except Exception:
-            self._jf_err('fverify')
+            waiting.pop(key, None)
+            self._jf_retry(tid, did, op, account, '无法确认', key[3])
 
-    def _jf_filter_verify_done(self, tid, did, op, account, response, error):
+    def _jf_verify_timeout(self, key, op, token):
+        waiting = getattr(self, '_jf_verify_wait', {})
+        if waiting.get(key) is not token:
+            return
+        waiting.pop(key, None)
+        self._jf_retry(key[1], key[2], op, key[0], '确认超时', key[3])
+
+    def _jf_filter_verify_done(self, tid, did, op, account, response, error, generation=None, token=None):
+        if getattr(self, '_unloaded', False):
+            return
+        key = self._jf_key(tid, did, account, generation)
+        if key is None:
+            return
+        waiting = getattr(self, '_jf_verify_wait', {})
+        if token is not None and waiting.get(key) is not token:
+            return
+        waiting.pop(key, None)
         try:
             if error is not None:
-                t = '?'
-                try:
-                    t = str(error.text)
-                except Exception:
-                    pass
-                self.log('[JF] fverify id=%d did=%d err=%s' % (tid, did, t))
-                self._jf_retry(tid, did, op, account, t)
+                self._jf_retry(tid, did, op, account, str(_field(error, 'text') or '请求失败'), key[3])
                 return
-            if response is None:
-                self.log('[JF] fverify id=%d did=%d nores' % (tid, did))
-                self._jf_rbk_pop((tid, did))
-                return
-            try:
-                nf = int(response.filters.size())
-            except Exception:
-                self.log('[JF] fverify id=%d badres' % tid)
-                self._jf_rbk_pop((tid, did))
-                return
+            filters = _field(response, 'filters')
+            if filters is None:
+                raise ValueError('empty response')
             fl = None
-            for i in range(nf):
-                try:
-                    f = response.filters.get(i)
-                    if int(_field(f, 'id') or 0) == tid:
-                        fl = f
-                        break
-                except Exception:
-                    continue
+            for i in range(int(filters.size())):
+                candidate = filters.get(i)
+                if int(_field(candidate, 'id') or 0) == tid:
+                    fl = candidate
+                    break
             if fl is None:
-                self.log('[JF] fverify id=%d missing on server' % tid)
-                self._jf_rbk_pop((tid, did))
-                return
+                raise ValueError('missing filter')
             from org.telegram.messenger import MessagesController
-            ip = None
-            try:
-                ip = MessagesController.getInstance(account).getInputPeer(did)
-            except Exception:
-                ip = None
+            ip = MessagesController.getInstance(account).getInputPeer(did)
             if not self._jf_peer_ok(ip):
-                self.log('[JF] fverify id=%d did=%d peer not ready, skip verdict' % (tid, did))
-                self._jf_rbk_pop((tid, did))
-                return
-            name = 'include_peers' if op == 'al' else 'exclude_peers'
-            hit = False
-            n = 0
-            try:
+                raise ValueError('peer unavailable')
+            actual = []
+            for name in ('include_peers', 'exclude_peers'):
                 arr = _field(fl, name)
-                n = int(arr.size())
-                for i in range(n):
-                    try:
-                        if self._jf_peer_match(ip, arr.get(i)):
-                            hit = True
-                            break
-                    except Exception:
-                        continue
-            except Exception:
-                self.log('[JF] fverify id=%d readfail' % tid)
-                return
-            if hit:
-                self._jf_rbk_pop((tid, did))
-                try:
-                    d = getattr(self, '_jf_rtr', None)
-                    if d is not None:
-                        d.pop((tid, did), None)
-                except Exception:
-                    pass
-                self.log('[JF] filterok id=%d did=%d %s' % (tid, did, name))
+                if arr is None:
+                    raise ValueError('missing peers')
+                actual.append(any(self._jf_peer_match(ip, arr.get(i)) for i in range(int(arr.size()))))
+            expected = getattr(self, '_jf_rbk', {}).get(key, {}).get('expected')
+            if expected is None:
+                raise ValueError('missing expectation')
+            if tuple(actual) == tuple(expected):
+                self._jf_rbk_pop(key)
             else:
-                self.log('[JF] filterfail id=%d did=%d %s n=%d (server rejected)' % (tid, did, name, n))
-                self._jf_rollback(tid, did, account, '服务器未接受')
+                self._jf_rollback(tid, did, account, '服务器未接受', key[3])
         except Exception:
-            self._jf_err('fverifydone')
-
+            self._jf_retry(tid, did, op, account, '响应无法确认', key[3])
     def _jf_filter_by_id(self, account, tid):
         try:
             from org.telegram.messenger import MessagesController
@@ -6712,7 +6765,7 @@ class ScrollToMediaPlugin(BasePlugin):
                 tid = int(self._jf_get(filt, 'id') or 0)
             except Exception:
                 tid = 0
-            real = self._jf_one_did(did)
+            real = self._jf_one_did(did, account)
             ready = real is not None
             if ready:
                 try:
@@ -6737,26 +6790,70 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             self._jf_err('apply')
 
-    def _jf_push(self, filt):
-        try:
-            self._jf_pf = filt
-            if getattr(self, '_jf_psched', False):
-                return
+    def _jf_push(self, filt, account):
+        if getattr(self, '_unloaded', False):
+            return
+        queue = getattr(self, '_jf_pending', None)
+        if queue is None:
+            queue = {}
+            self._jf_pending = queue
+        queue[(int(account), int(self._jf_get(filt, 'id')))] = filt
+        if not getattr(self, '_jf_psched', False):
             self._jf_psched = True
-            from org.telegram.messenger import AndroidUtilities
-            AndroidUtilities.runOnUIThread(_JfRunner(self, self._jf_push_now), 350)
-        except Exception:
-            self._jf_push_now()
+            self._jf_post(self._jf_push_now, None, 350)
 
     def _jf_push_now(self):
         self._jf_psched = False
-        filt = getattr(self, '_jf_pf', None)
-        self._jf_pf = None
-        if filt is None:
+        if getattr(self, '_unloaded', False):
             return
-        self._jf_push_direct(filt, self._jf_account())
+        queue = getattr(self, '_jf_pending', {})
+        busy = getattr(self, '_jf_inflight', {})
+        for key, filt in list(queue.items()):
+            if key in busy:
+                continue
+            queue.pop(key, None)
+            self._jf_push_direct(filt, key[0])
+
+    def _jf_push_timeout(self, fid, account, pending, request_id):
+        if getattr(self, '_unloaded', False):
+            return
+        if getattr(self, '_jf_inflight', {}).get((int(account), int(fid))) is not pending:
+            return
+        try:
+            from org.telegram.tgnet import ConnectionsManager
+            ConnectionsManager.getInstance(account).cancelRequest(request_id, True)
+        except Exception:
+            self._jf_err('push-cancel')
+        self._jf_push_done(fid, account, pending, None, None)
+
+    def _jf_push_done(self, fid, account, pending, response, error):
+        if getattr(self, '_unloaded', False):
+            return
+        queue_key = (int(account), int(fid))
+        busy = getattr(self, '_jf_inflight', {})
+        if busy.get(queue_key) is not pending:
+            return
+        busy.pop(queue_key, None)
+        for key, state in pending.items():
+            active = self._jf_key(fid, key[2], account)
+            if active is None:
+                continue
+            if active != key:
+                if error is None and response is not None:
+                    snap = getattr(self, '_jf_rbk', {}).get(active)
+                    if snap is not None:
+                        snap.update(al=state[0], ns=state[1], pin=state[2])
+                continue
+            if error is not None:
+                self._jf_rollback(fid, key[2], account,
+                                  str(_field(error, 'text') or '保存失败'), key[3])
+            else:
+                self._jf_post(lambda k=key, s=state: self._jf_filter_verify(
+                    fid, k[2], s[:2], account, k[3]), None, 500)
+        self._jf_push_now()
 
     def _jf_push_direct(self, filt, account):
+        fid = int(self._jf_get(filt, 'id') or 0)
         try:
             from java.util import ArrayList as JArrayList
             from org.telegram.messenger import MessagesController
@@ -6807,7 +6904,22 @@ class ScrollToMediaPlugin(BasePlugin):
             self._jf_put(tldf, 'exclude_peers', self._jf_peers(self._jf_get(filt, 'neverShow'), mc))
             self._jf_put(tldf, 'pinned_peers', self._jf_peers(self._jf_pinned_ids(self._jf_get(filt, 'pinnedDialogs')), mc))
             self._jf_put(req, 'filter', tldf)
-            ConnectionsManager.getInstance(account).sendRequest(req, _JfPushResp(self, fid))
+            pending = {}
+            for key, snap in list(getattr(self, '_jf_rbk', {}).items()):
+                if key[:2] == (int(account), fid):
+                    desired = snap.get('expected')
+                    if desired is not None:
+                        state = self._jf_snap(filt, key[2]) or {}
+                        pending[key] = tuple(desired) + (state.get('pin'),)
+            busy = getattr(self, '_jf_inflight', None)
+            if busy is None:
+                busy = {}
+                self._jf_inflight = busy
+            busy[(int(account), fid)] = pending
+            request_id = ConnectionsManager.getInstance(account).sendRequest(
+                req, _JfPushResp(self, fid, account, pending))
+            self._jf_post(lambda: self._jf_push_timeout(
+                fid, account, pending, request_id), None, 45000)
             try:
                 mc.onFilterUpdate(filt)
             except Exception:
@@ -6821,8 +6933,11 @@ class ScrollToMediaPlugin(BasePlugin):
                 fid, ff, self._jf_get(filt, 'alwaysShow').size() if self._jf_get(filt, 'alwaysShow') is not None else -1,
                 self._jf_get(filt, 'neverShow').size() if self._jf_get(filt, 'neverShow') is not None else -1))
         except Exception:
+            getattr(self, '_jf_inflight', {}).pop((int(account), fid), None)
+            for key in list(getattr(self, '_jf_rbk', {})):
+                if key[:2] == (int(account), fid):
+                    self._jf_rollback(fid, key[2], account, '无法提交', key[3])
             self._jf_err('pushdir')
-
     def _jf_peers(self, arr, mc):
         from java.util import ArrayList as JArrayList
         out = JArrayList()
@@ -6863,7 +6978,7 @@ class ScrollToMediaPlugin(BasePlugin):
 
     def _jf_archive_did(self, did, account, on=True):
         try:
-            real = self._jf_one_did(did)
+            real = self._jf_one_did(did, account)
             if real is None:
                 self.log('[JF] nodlg did=%d' % did)
                 return
