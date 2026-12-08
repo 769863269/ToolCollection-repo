@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.5.0'
+__version__ = '2.6.0'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -862,6 +862,30 @@ class _JfFilterResp(dynamic_proxy(jclass('org.telegram.tgnet.RequestDelegate')))
         except Exception:
             pass
 
+class _JfJoinResp(dynamic_proxy(jclass('org.telegram.tgnet.RequestDelegate'))):
+
+    def __init__(self, plugin, delegate, account, chat_id):
+        super().__init__()
+        self.plugin = plugin
+        self.delegate = delegate
+        self.account = account
+        self.chat_id = chat_id
+        self.epoch = getattr(plugin, '_jf_epoch', 0)
+        self.done = False
+
+    def run(self, response, error):
+        try:
+            if self.delegate is not None:
+                self.delegate.run(response, error)
+        finally:
+            if not self.done:
+                self.done = True
+                try:
+                    self.plugin._jf_join_done(response, error, self.account, self.chat_id, self.epoch)
+                except Exception:
+                    self.plugin._jf_err('join-response')
+
+
 class _JoinFolderHook(MethodHook):
 
     def __init__(self, plugin):
@@ -926,6 +950,14 @@ class ScrollToMediaPlugin(BasePlugin):
         self._jf_tried = False
         self._jf_state = None
         self._jf_last = {}
+        self._jf_epoch = 0
+        self._jf_pending = {}
+        self._jf_inflight = {}
+        self._jf_verify_wait = {}
+        self._jf_rload = set()
+        self._jf_rbk = {}
+        self._jf_rtr = {}
+        self._jf_ops = {}
         self._as_hooks = []
         self._as_tried = False
         self._rfs_hooks = []
@@ -3304,6 +3336,10 @@ class ScrollToMediaPlugin(BasePlugin):
         try:
             now = time.time()
             if now - float(getattr(self, '_fp_tip_last', 0.0) or 0.0) < 1.5:
+                try:
+                    self._fp_last_dids = None
+                except Exception:
+                    pass
                 return
             self._fp_tip_last = now
         except Exception:
@@ -4436,6 +4472,10 @@ class ScrollToMediaPlugin(BasePlugin):
         if not st:
             return False
         if st.get('native'):
+            try:
+                self._fp_last_dids = None
+            except Exception:
+                pass
             self._fp_done_tip(self._fp_send_count(alert))
             return False
         acc0 = self._fp_acc_of(alert)
@@ -5228,26 +5268,22 @@ class ScrollToMediaPlugin(BasePlugin):
             return
         try:
             from java.lang import Class
-            cls = Class.forName('org.telegram.messenger.MessagesController')
+            cls = Class.forName('org.telegram.tgnet.ConnectionsManager')
+            candidates = []
             for m in cls.getDeclaredMethods():
-                nm = str(m.getName())
-                try:
-                    types = [str(x.getName()) for x in m.getParameterTypes()]
-                except Exception:
+                if str(m.getName()) != 'sendRequest':
                     continue
-                if nm == 'addUserToChat':
-                    if 'java.lang.Runnable' not in types:
-                        continue
-                    try:
-                        m.setAccessible(True)
-                        h = self.hook_method(m, _JoinFolderHook(self))
-                        if h is not None:
-                            self._jf_hooks.append(h)
-                            self._jf_names.append('chat')
-                            ok = True
-                    except Exception:
-                        pass
-
+                types = [str(x.getName()) for x in m.getParameterTypes()]
+                if types[:2] == ['org.telegram.tgnet.TLObject', 'org.telegram.tgnet.RequestDelegate']:
+                    candidates.append((len(types), m))
+            if candidates:
+                m = max(candidates, key=lambda item: item[0])[1]
+                m.setAccessible(True)
+                h = self.hook_method(m, _JoinFolderHook(self))
+                if h is not None:
+                    self._jf_hooks.append(h)
+                    self._jf_names.append('request')
+                    ok = True
         except Exception:
             pass
         try:
@@ -5266,9 +5302,10 @@ class ScrollToMediaPlugin(BasePlugin):
                         pass
         except Exception:
             pass
-        if not self._jf_hooks:
-            self._jf_tried = False
-            self._hook_warn('jf_hook', '聊天文件夹：钩子安装失败')
+        if not ok:
+            if not self._jf_hooks:
+                self._jf_tried = False
+            self._hook_warn('jf_hook', '聊天文件夹：入群钩子安装失败')
         try:
             self._jf_dismiss_ensure()
         except Exception:
@@ -5279,7 +5316,19 @@ class ScrollToMediaPlugin(BasePlugin):
             pass
         self.log('[JF] install ok=%s n=%d %s self=%d' % (ok, len(self._jf_hooks), ','.join(self._jf_names), self._jf_self_uid(self._jf_account())))
 
+
     def _jf_uninstall(self):
+        self._jf_epoch = int(getattr(self, '_jf_epoch', 0)) + 1
+        self._jf_pending = {}
+        self._jf_inflight = {}
+        self._jf_verify_wait = {}
+        self._jf_rload = set()
+        self._jf_rbk = {}
+        self._jf_rtr = {}
+        self._jf_ops = {}
+        self._jf_psched = False
+        self._jf_sheet = None
+        self._jf_arch_sheet = None
         handles = self._jf_hooks
         self._jf_hooks = []
         for h in handles:
@@ -5307,48 +5356,78 @@ class ScrollToMediaPlugin(BasePlugin):
         self._jf_pf = None
         self._jf_tried = False
 
+
     def _jf_before(self, param):
-        if not self._jf_wanted():
+        if getattr(self, '_unloaded', False) or not self._jf_wanted():
             return
         try:
-            args = param.args
-            if args is None or len(args) < 5:
+            request = param.args[0]
+            name = self._jf_cls(request).rsplit('$', 1)[-1]
+            if name not in ('TL_channels_joinChannel', 'TL_messages_importChatInvite', 'TL_messages_addChatUser'):
                 return
-            chat_id = int(args[0])
-            if chat_id == 0:
+            account = self._jf_get(param.thisObject, 'currentAccount')
+            if account is None:
                 return
-            try:
-                frag = args[4]
-            except Exception:
-                frag = None
-            if frag is None or not hasattr(frag, 'showDialog'):
+            account = int(account)
+            chat_id = 0
+            if name == 'TL_channels_joinChannel':
+                chat_id = int(request.channel.channel_id)
+            elif name == 'TL_messages_addChatUser':
+                user = request.user_id
+                if not self._jf_cls(user).endswith('$TL_inputUserSelf'):
+                    uid = int(getattr(user, 'user_id', 0))
+                    if uid <= 0 or uid != self._jf_self_uid(account):
+                        return
+                chat_id = int(request.chat_id)
+            if name != 'TL_messages_importChatInvite' and chat_id <= 0:
                 return
-            try:
-                account = int(param.thisObject.currentAccount)
-            except Exception:
-                account = 0
-            uid = None
-            try:
-                uid = self._jf_user_uid(args[1])
-            except Exception:
-                uid = None
-            if uid is None:
-                self.log('[JF] uid? cls=%s' % self._jf_cls(args[1]))
-                return
-            self_uid = self._jf_self_uid(account)
-            if self_uid > 1 and uid > 0 and uid != self_uid:
-                self.log('[JF] skip uid=%d self=%d' % (uid, self_uid))
-                return
-            now = time.time()
-            if now - self._jf_last.get(chat_id, 0.0) < 3.0:
-                return
-            if len(self._jf_last) > 200:
-                self._jf_last.clear()
-            self._jf_last[chat_id] = now
+            param.args[1] = _JfJoinResp(self, param.args[1], account, chat_id)
         except Exception:
+            self._jf_err('join-request')
+
+
+    def _jf_join_done(self, response, error, account, chat_id, epoch):
+        if epoch != getattr(self, '_jf_epoch', 0) or error is not None or response is None or not self._jf_wanted():
             return
-        did = self._jf_did(chat_id, account)
-        self._jf_show(did, account, frag)
+        chats = getattr(response, 'chats', None)
+        if chats is None:
+            updates = getattr(response, 'updates', None)
+            chats = getattr(updates, 'chats', None) if updates is not None else None
+        if chats is None:
+            return
+        if chat_id <= 0:
+            if chats.size() == 0:
+                return
+            chat = chats.get(0)
+            if bool(getattr(chat, 'left', False)) or bool(getattr(chat, 'kicked', False)):
+                return
+            chat_id = int(chat.id)
+        if chat_id <= 0:
+            return
+        self._jf_dispatch(lambda: self._jf_post(
+            lambda: self._jf_join_show(chat_id, account), None, 450), epoch)
+
+    def _jf_join_show(self, chat_id, account):
+        if getattr(self, '_unloaded', False) or not self._jf_wanted():
+            return
+        try:
+            from client_utils import get_last_fragment
+            frag = get_last_fragment()
+        except Exception:
+            frag = None
+        if frag is None or int(frag.getCurrentAccount()) != account:
+            return
+        if frag.getParentActivity() is None or frag.isFinishing():
+            return
+        now = time.monotonic()
+        key = (account, chat_id)
+        if now - self._jf_last.get(key, float('-inf')) < 3.0:
+            return
+        if len(self._jf_last) > 200:
+            self._jf_last.clear()
+        self._jf_last[key] = now
+        self._jf_show(-abs(chat_id), account, frag)
+
 
     def _jf_cls(self, v):
         try:
@@ -5696,6 +5775,19 @@ class ScrollToMediaPlugin(BasePlugin):
             except Exception:
                 self._crit('jf_arch_default')
 
+    def _jf_dispatch(self, fn, epoch):
+        if getattr(self, '_unloaded', False) or epoch != getattr(self, '_jf_epoch', 0):
+            return
+        try:
+            from org.telegram.messenger import AndroidUtilities
+            def run():
+                if epoch == getattr(self, '_jf_epoch', 0):
+                    fn()
+            AndroidUtilities.runOnUIThread(_JfRunner(self, run))
+        except Exception:
+            self._jf_err('dispatch')
+
+
     def _jf_sheet_delegate(self, sheet):
         try:
             self._jf_sheet = sheet
@@ -5886,10 +5978,13 @@ class ScrollToMediaPlugin(BasePlugin):
             self._jf_post(lambda: self._jf_apply(did, filt, account, frag), frag)
 
     def _jf_post(self, fn, frag=None, delay=250):
+        epoch = getattr(self, '_jf_epoch', 0)
         try:
             from org.telegram.messenger import AndroidUtilities
 
             def run():
+                if epoch != getattr(self, '_jf_epoch', 0):
+                    return
                 try:
                     fn()
                 except Exception:
@@ -5909,6 +6004,7 @@ class ScrollToMediaPlugin(BasePlugin):
             fn()
         except Exception:
             self._jf_err('post')
+
 
     def _jf_fix_text(self, frag, fix=True):
         try:
