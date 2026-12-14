@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.6.2'
+__version__ = '2.7.0'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -271,7 +271,51 @@ except Exception:
 
 _FP_UI = [None, None]
 
+
+# ---- ⑥ 转发回执轻量增强：messageSendError 异步失败观测 ----
+try:
+    _FP_RX_DELEGATE_BASE = dynamic_proxy(
+        jclass('org.telegram.messenger.NotificationCenter$NotificationCenterDelegate'))
+    _FP_RX_BASE_OK = True
+except Exception:
+    _FP_RX_DELEGATE_BASE = object
+    _FP_RX_BASE_OK = False
+
+
+class _FpRxObserver(_FP_RX_DELEGATE_BASE):
+
+    def __init__(self, plugin):
+        super().__init__()
+        self.plugin = plugin
+
+    def didReceivedNotification(self, id, account, *rest):
+        # Chaquopy 把 Java Object... args 映射为 Python list（单个参数）；
+        # 用 *rest 兼容个别版本把每个 vararg 单独传入的情形。
+        try:
+            pl = self.plugin
+            if pl is None or getattr(pl, '_unloaded', False):
+                return
+            from org.telegram.messenger import NotificationCenter
+            try:
+                if int(id) != int(NotificationCenter.messageSendError):
+                    return
+            except Exception:
+                return
+            if len(rest) == 1 and isinstance(rest[0], (list, tuple)):
+                payload = rest[0]
+            else:
+                payload = rest
+            obj = payload[0] if payload else None
+            did = pl._fp_rx_did_from_payload(obj)
+            if did is None:
+                return
+            pl._fp_rx_hit(int(account), int(did))
+        except Exception:
+            pass
+
 JF_VERBOSE = False
+# 「所有文件夹（不归类）」哨兵 folder id：避开真实文件夹(>=1)、归档(1)、隐式 all(0)、新建(None/<=0)
+JF_ALL_ID = -100
 JF_OVL_FIX = True
 
 class _QrRunnable(dynamic_proxy(_QR_RUNNABLE)):
@@ -442,18 +486,30 @@ class _RfsSurfacePublic(MethodHook):
 
 class _AsTextHook(MethodHook):
 
-    def __init__(self, plugin, span_cls, spannable_cls):
+    def __init__(self, plugin, span_cls, spannable_cls, from_result=False):
         self.plugin = plugin
         self.span_cls = span_cls
         self.spannable_cls = spannable_cls
+        self.from_result = from_result
 
     def after_hooked_method(self, param):
         try:
-            text = param.args[0]
+            text = param.getResult() if self.from_result else param.args[0]
         except Exception:
             return
         if text is None:
             return
+        batch = getattr(self.plugin, '_as_batch', None)
+        if batch is not None:
+            try:
+                result = batch.invoke(None, [text])
+                if result is True or (hasattr(result, 'booleanValue') and result.booleanValue()):
+                    return
+            except Exception:
+                pass
+            if getattr(self.plugin, '_as_batch', None) is batch:
+                self.plugin._as_batch = None
+                self.plugin._crit('as_batch_fallback')
         try:
             if self.spannable_cls is not None and not self.spannable_cls.isInstance(text):
                 return
@@ -469,7 +525,8 @@ class _AsTextHook(MethodHook):
         for span in list(spans):
             try:
                 if span is not None and bool(span.isSpoiler()):
-                    text.removeSpan(span)
+                    run = span.getTextStyleRun()
+                    _set_field(run, 'flags', int(span.getStyleFlags()) & ~256)
             except Exception:
                 pass
 
@@ -527,6 +584,19 @@ class _VqOpenHook(MethodHook):
         except Exception:
             pass
 
+class _HideAssignedAllHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        try:
+            rows = param.getResult()
+            result = self.plugin._hfa_filter(param.thisObject, param.args, rows)
+            if result is not rows:
+                param.setResult(result)
+        except Exception:
+            self.plugin._crit('hide_assigned_list')
+
 class _VqCloseHook(MethodHook):
 
     def __init__(self, plugin):
@@ -537,6 +607,31 @@ class _VqCloseHook(MethodHook):
             self.plugin._vq_on_close()
         except Exception:
             pass
+
+class _VideoPauseCloseHook(MethodHook):
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+        self.pending = {}
+        self.lock = threading.Lock()
+
+    def before_hooked_method(self, param):
+        try:
+            state = self.plugin._vdp_capture(param.thisObject)
+            if state is not None:
+                with self.lock:
+                    self.pending[getattr(param, 'java', param)] = state
+        except Exception:
+            self.plugin._crit('video_pause_capture')
+
+    def after_hooked_method(self, param):
+        try:
+            with self.lock:
+                state = self.pending.pop(getattr(param, 'java', param), None)
+            if state is not None and not param.hasThrowable():
+                self.plugin._vdp_pause(state)
+        except Exception:
+            self.plugin._crit('video_pause_close')
 
 class _JfSheetDelegate(_JF_DELEGATE_BASE):
 
@@ -560,6 +655,18 @@ class _JfWrapDelegate(_JF_DELEGATE_BASE):
 
     def didSelectFilter(self, filt, param):
         try:
+            sel = getattr(self.plugin, '_jf_selection', None)
+            if (self.plugin._jf_multi_select() and sel is not None and
+                    self.sheet == sel.get('sheet')):
+                fid = int(self.plugin._jf_get(filt, 'id') or 0)
+                if fid in sel.get('values', {}):
+                    sel['values'][fid] = self.plugin._jf_bool(param)
+                    sel.setdefault('touched', set()).add(fid)
+                    param.setResult(None)
+                    return
+        except Exception:
+            pass
+        try:
             if self.plugin._jf_is_arch(filt):
                 self.plugin._jf_sheet_archive(self.sheet, not self.plugin._jf_bool(param))
         except Exception:
@@ -568,6 +675,45 @@ class _JfWrapDelegate(_JF_DELEGATE_BASE):
             self.orig.didSelectFilter(filt, param)
         except Exception:
             pass
+
+class _JfClickHook(MethodHook):
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            args = param.args
+            if len(args) >= 2 and self.plugin._jf_click(param.thisObject, args[0], args[1]):
+                param.setResult(None)
+        except Exception:
+            self.plugin._jf_err('click')
+
+class _JfBindHook(MethodHook):
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        try:
+            args = param.args
+            if len(args) >= 2:
+                self.plugin._jf_bind(param.thisObject, args[0], args[1])
+        except Exception:
+            self.plugin._jf_err('bind')
+
+class _JfReloadResp(dynamic_proxy(jclass('org.telegram.messenger.Utilities$Callback'))):
+    def __init__(self, plugin, account, pending):
+        super().__init__()
+        self.plugin = plugin
+        self.account = account
+        self.pending = pending
+        self.epoch = getattr(plugin, '_jf_epoch', 0)
+
+    def run(self, value):
+        success = str(value).lower() == 'true'
+        self.plugin._jf_dispatch(lambda: self.plugin._jf_reload_done(
+            self.account, self.pending, success), self.epoch)
 
 class _JfDismissHook(MethodHook):
 
@@ -904,6 +1050,181 @@ class _JfRunner(dynamic_proxy(jclass('java.lang.Runnable'))):
         except Exception:
             self.plugin._jf_err('runner')
 
+# ---- 相邻媒体预加载（官方 v2.1.7 _pw_*；去白名单，纯契约校验 + 回滚） ----
+def _tc_identity(obj):
+    try:
+        from java.lang import System
+        return int(System.identityHashCode(obj))
+    except Exception:
+        return id(obj)
+
+
+def _tc_ref(obj):
+    try:
+        from java.lang.ref import WeakReference
+        return WeakReference(obj).get
+    except Exception:
+        try:
+            import weakref
+            return weakref.ref(obj)
+        except Exception:
+            return lambda: obj
+
+
+class _PwWindow:
+    MAX_ITEMS = 160
+    EDGE = 5
+
+    def __init__(self, key, rows):
+        self.key = key
+        self.rows = {int(ident): value for ident, value in rows if int(ident) > 0}
+        self.cursor = {'older': min(self.rows), 'newer': max(self.rows)}
+        self.done = {'older': False, 'newer': False}
+        self.errors = {'older': 0, 'newer': 0}
+        self.pending = {}
+        self.cancelled = []
+        self.serial = 0
+
+    def start(self, side):
+        if side not in self.cursor or side in self.pending or self.done[side] or self.errors[side] >= 2:
+            return None
+        self.serial += 1
+        token = {'boundary': self.cursor[side], 'serial': self.serial}
+        self.pending[side] = token
+        return token
+
+    def fail(self, side, token):
+        if self.pending.get(side) is not token:
+            return False
+        self.pending.pop(side)
+        self.errors[side] += 1
+        return True
+
+    def merge(self, side, token, raw_ids, rows, current, live):
+        if self.pending.get(side) is not token:
+            return None
+        live = dict(live)
+        if current not in live:
+            return None
+        boundary = token['boundary']
+        valid = {int(ident) for ident in raw_ids if int(ident) > 0 and (int(ident) < boundary if side == 'older' else int(ident) > boundary)}
+        self.pending.pop(side)
+        self.errors[side] = 0
+        if valid:
+            self.cursor[side] = min(valid) if side == 'older' else max(valid)
+        else:
+            self.done[side] = True
+        self.rows = live
+        for ident, value in rows:
+            if ident in valid and ident not in self.rows:
+                self.rows[ident] = value
+        ordered = sorted(self.rows)
+        index = ordered.index(current)
+        if len(ordered) > self.MAX_ITEMS:
+            begin = max(0, min(index - self.MAX_ITEMS // 2, len(ordered) - self.MAX_ITEMS))
+            kept = ordered[begin:begin + self.MAX_ITEMS]
+            for direction, removed in (('older', kept[0] != ordered[0]), ('newer', kept[-1] != ordered[-1])):
+                if removed:
+                    self.cursor[direction] = kept[0] if direction == 'older' else kept[-1]
+                    self.done[direction] = False
+                    self.errors[direction] = 0
+                    pending = self.pending.pop(direction, None)
+                    if pending is not None:
+                        self.cancelled.append(pending)
+            self.rows = {ident: self.rows[ident] for ident in kept}
+            ordered = kept
+            index = ordered.index(current)
+        return [(ident, self.rows[ident]) for ident in ordered], index
+
+    def near(self, current):
+        ordered = sorted(self.rows)
+        if current not in self.rows:
+            return []
+        index = ordered.index(current)
+        return [side for side, close in (('older', index < self.EDGE), ('newer', index >= len(ordered) - self.EDGE)) if close and not self.done[side]]
+
+
+class _PwOpenHook(MethodHook):
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            self.plugin._pw_begin(param.thisObject, param.args)
+        except Exception:
+            self.plugin._pw_close()
+            self.plugin._crit('photo_window_open')
+
+    def after_hooked_method(self, param):
+        try:
+            self.plugin._pw_opened(param.thisObject)
+        except Exception:
+            self.plugin._pw_close()
+            self.plugin._crit('photo_window_opened')
+
+
+class _PwIndexHook(MethodHook):
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            state = self.plugin._pw_live(param.thisObject)
+            if state is not None:
+                _set_field(param.thisObject, 'loadingMoreImages', True)
+        except Exception:
+            self.plugin._crit('photo_window_index_before')
+
+    def after_hooked_method(self, param):
+        try:
+            state = self.plugin._pw_live(param.thisObject)
+            if state is not None:
+                self.plugin._pw_controls(state)
+                self.plugin._pw_pump(state)
+        except Exception:
+            self.plugin._crit('photo_window_index_after')
+
+
+class _PwNotificationHook(MethodHook):
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            if self.plugin._pw_notice(param.thisObject, param.args):
+                param.setResult(None)
+        except Exception:
+            self.plugin._crit('photo_window_notice')
+
+
+class _PwCloseHook(MethodHook):
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        state = getattr(self.plugin, '_pw_state', None)
+        if state is not None and state['identity'] == _tc_identity(param.thisObject):
+            self.plugin._pw_close()
+
+
+class _PwResponse(dynamic_proxy(jclass('org.telegram.tgnet.RequestDelegate'))):
+
+    def __init__(self, plugin, state, side, token):
+        super().__init__()
+        self.plugin = plugin
+        self.state = state
+        self.side = side
+        self.token = token
+
+    def run(self, response, error):
+        from android_utils import run_on_ui_thread
+        run_on_ui_thread(lambda: self.plugin._pw_result(self.state, self.side, self.token, response, error))
+
+
 class ScrollToMediaPlugin(BasePlugin):
 
     def __init__(self):
@@ -913,24 +1234,49 @@ class ScrollToMediaPlugin(BasePlugin):
         self._qr_unhooks = []
         self._qr_active = False
         self._jf_hooks = []
+        self._jf_click_hooks = []
+        self._jf_click_hooked = False
+        self._jf_bind_hooks = []
+        self._jf_bind_hooked = False
         self._jf_tried = False
         self._jf_state = None
+        self._jf_selection = None
+        self._jf_batch = None
+        self._jf_batches = []
+        self._jf_notice_queue = []
+        self._jf_notice_running = False
+        self._jf_notice_view = None
         self._jf_last = {}
         self._jf_epoch = 0
         self._jf_seq = 0
         self._jf_pending = {}
         self._jf_inflight = {}
         self._jf_verify_wait = {}
-        self._jf_rload = set()
+        self._jf_rload = {}
         self._jf_rbk = {}
         self._jf_rtr = {}
         self._jf_ops = {}
         self._as_hooks = []
         self._as_tried = False
+        self._as_native = False
+        self._as_batch = None
+        self._vdp_hooks = []
+        self._vdp_enabled = False
+        self._pw_hooks = []
+        self._pw_state = None
+        self._pw_enabled = False
+        self._pw_methods = {}
+        self._hfa_hooks = []
+        self._hfa_native = None
+        self._hfa_enabled = False
+        self._hfa_mask = 0
         self._rfs_hooks = []
         self._rfs_tried = False
         self._hnb_hooks = []
         self._hnb_tried = False
+        self._fp_rx_batches = {}
+        self._fp_rx_observers = {}
+        self._fp_rx_seq = 0
 
     def _gc_keeper_start(self):
         if self._gc_stop is not None:
@@ -956,6 +1302,416 @@ class ScrollToMediaPlugin(BasePlugin):
                 stop.set()
             except Exception:
                 pass
+
+    def _pw_ensure(self):
+        enabled = not getattr(self, '_unloaded', False) and bool(self.get_setting('photo_anchor_window', False))
+        if not enabled:
+            self._pw_uninstall()
+            return
+        if self._pw_hooks:
+            return
+        try:
+            # 不硬编码客户端白名单：以 PhotoViewer 契约校验作为唯一准入条件。
+            from java.lang import Class
+            cls = Class.forName('org.telegram.ui.PhotoViewer')
+            signatures = {
+                'onPhotoShow': ['org.telegram.messenger.MessageObject', 'org.telegram.tgnet.TLRPC$FileLocation', 'org.telegram.messenger.ImageLocation', 'org.telegram.messenger.ImageLocation', 'java.util.ArrayList', 'java.util.ArrayList', 'java.util.List', 'int', 'org.telegram.ui.PhotoViewer$PlaceProviderObject'],
+                'setImageIndex': ['int', 'boolean', 'boolean', 'boolean'],
+                'setIsAboutToSwitchToIndex': ['int', 'boolean', 'boolean', 'boolean'],
+                'didReceivedNotification': ['int', 'int', '[Ljava.lang.Object;'],
+                'onPhotoClosed': ['org.telegram.ui.PhotoViewer$PlaceProviderObject'],
+                'destroyPhotoViewer': [],
+                'setImages': [],
+                'getFileName': ['int'],
+            }
+            found = {}
+            for method in cls.getDeclaredMethods():
+                name = str(method.getName())
+                if name in signatures and [str(kind.getName()) for kind in method.getParameterTypes()] == signatures[name]:
+                    method.setAccessible(True)
+                    found[name] = method
+            if set(found) != set(signatures):
+                raise RuntimeError('viewer method contract changed')
+            for name in ('currentAccount', 'currentDialogId', 'topicId', 'classGuid', 'imagesArr', 'imagesByIds', 'currentIndex', 'switchingToIndex', 'currentMessageObject', 'loadingMoreImages', 'needSearchImageInArr', 'isFirstLoading', 'currentFileNames'):
+                if _resolve_field(cls, name) is _NO_FIELD:
+                    raise RuntimeError('viewer field contract changed: ' + name)
+            group_field = cls.getDeclaredField('groupedPhotosListView')
+            group_method = group_field.getType().getDeclaredMethod('fillList')
+            group_method.setAccessible(True)
+            self._pw_methods = found
+            self._pw_methods['fillList'] = group_method
+            from org.telegram.messenger import NotificationCenter
+            self._pw_notices = (int(NotificationCenter.mediaCountDidLoad), int(NotificationCenter.mediaDidLoad))
+            self._pw_deleted_notice = int(NotificationCenter.messagesDeleted)
+            self._pw_edited_notice = int(NotificationCenter.replaceMessagesObjects)
+            for name, hook in (
+                ('onPhotoShow', _PwOpenHook(self)),
+                ('setImageIndex', _PwIndexHook(self)),
+                ('setIsAboutToSwitchToIndex', _PwIndexHook(self)),
+                ('didReceivedNotification', _PwNotificationHook(self)),
+                ('onPhotoClosed', _PwCloseHook(self)),
+                ('destroyPhotoViewer', _PwCloseHook(self)),
+            ):
+                handle = self.hook_method(found[name], hook)
+                if handle is None:
+                    raise RuntimeError('viewer hook failed: ' + name)
+                self._pw_hooks.append(handle)
+            self._pw_enabled = True
+        except Exception as exc:
+            self._pw_uninstall()
+            self.log('[ERR] photo_window_install: %s' % exc)
+            self._hook_warn('photo_window_install', '图片锚点加载：当前客户端接口不可用')
+
+    def _pw_uninstall(self):
+        self._pw_enabled = False
+        self._pw_close(restore=True)
+        handles = self._pw_hooks
+        self._pw_hooks = []
+        for handle in handles:
+            try:
+                self.unhook_method(handle)
+            except Exception:
+                self._crit('photo_window_unhook')
+        self._pw_methods = {}
+
+    def _pw_key(self, viewer):
+        return tuple(int(_field(viewer, name) or 0) for name in ('currentAccount', 'currentDialogId', 'topicId', 'classGuid'))
+
+    def _pw_live(self, viewer=None):
+        state = self._pw_state
+        if state is None or not self._pw_enabled or getattr(self, '_unloaded', False):
+            return None
+        target = state['viewer']()
+        if target is None:
+            self._pw_close()
+            return None
+        if viewer is not None and _tc_identity(viewer) != state['identity']:
+            return None
+        from org.telegram.messenger import UserConfig
+        key = self._pw_key(target)
+        same_key = key == state['key'] if state['ready'] else key[:3] == state['key'][:3]
+        if not same_key or int(UserConfig.selectedAccount) != state['key'][0]:
+            self._pw_close()
+            return None
+        if not state['ready']:
+            state['key'] = key
+        return state
+
+    def _pw_begin(self, viewer, args):
+        self._pw_close()
+        if not self._pw_enabled or getattr(self, '_unloaded', False) or len(args) != 9:
+            return
+        message = args[0]
+        if message is None or any(args[index] is not None for index in (1, 2, 3, 4, 5, 6)):
+            return
+        key = self._pw_key(viewer)
+        account, dialog, topic, guid = key
+        if not dialog or topic < 0 or topic > 2147483647:
+            return
+        if int(_field(viewer, 'mergeDialogId') or 0) or bool(_field(viewer, 'currentFiltered')):
+            return
+        if _field(viewer, 'currentFilterTag') is not None or str(_field(viewer, 'currentFilterQuery') or ''):
+            return
+        chat = _field(viewer, 'parentChatActivity')
+        provider = _field(viewer, 'placeProvider')
+        if chat is None or provider is None or int(chat.getChatMode()) != 0 or bool(provider.forceAllInGroup()) or int(provider.getTotalImageCount()) > 0:
+            return
+        if bool(chat.isThreadChat()) and not topic:
+            return
+        from org.telegram.messenger import DialogObject, MediaDataController
+        if bool(DialogObject.isEncryptedDialog(jlong(dialog))) or int(MediaDataController.getMediaType(message.messageOwner)) != 0:
+            return
+        ident = int(message.getId())
+        feed_id = getattr(message, 'getFeedRealId', None)
+        if ident <= 0 or feed_id is not None and int(feed_id()) != ident or int(message.getDialogId()) != dialog or int(message.currentAccount) != account:
+            return
+        if int(_field(message, 'eventId') or 0) or bool(message.scheduled) or bool(message.isQuickReply()) or bool(message.isSponsored()) or bool(message.isHiddenSensitive()):
+            return
+        if _field(viewer, 'currentAnimation') is not None:
+            return
+        self._pw_state = {'viewer': _tc_ref(viewer), 'identity': _tc_identity(viewer), 'key': key, 'window': _PwWindow(key, [(ident, message)]), 'ready': False}
+
+    def _pw_opened(self, viewer):
+        state = self._pw_live(viewer)
+        if state is None:
+            return
+        if not bool(_field(viewer, 'needSearchImageInArr')) or int(_field(viewer, 'sharedMediaType') or 0) != 0:
+            self._pw_close()
+            return
+        rows = self._pw_rows(viewer)
+        current = _field(viewer, 'currentMessageObject')
+        if len(rows) != 1 or current is None or int(current.getId()) != rows[0][0]:
+            self._pw_close()
+            return
+        state['window'] = _PwWindow(state['key'], rows)
+        state['ready'] = True
+        _set_field(viewer, 'needSearchImageInArr', False)
+        _set_field(viewer, 'isFirstLoading', False)
+        self._pw_controls(state)
+        self._pw_pump(state)
+
+    def _pw_rows(self, viewer):
+        rows = _field(viewer, 'imagesArr')
+        if rows is None:
+            return []
+        return [(int(rows.get(index).getId()), rows.get(index)) for index in range(int(rows.size()))]
+
+    def _pw_controls(self, state):
+        viewer = state['viewer']()
+        _set_field(viewer, 'loadingMoreImages', True)
+        if state['ready']:
+            _set_field(viewer, 'needSearchImageInArr', False)
+            count = _field(viewer, 'countView')
+            if count is not None:
+                count.updateShow(False, False)
+
+    def _pw_notice(self, viewer, args):
+        state = self._pw_live(viewer)
+        if state is None or len(args) != 3 or int(args[1]) != state['key'][0]:
+            return False
+        notice, values = int(args[0]), args[2]
+        account, dialog, topic, guid = state['key']
+        changed = []
+        if notice == getattr(self, '_pw_deleted_notice', None) and len(values) >= 3 and not bool(values[2]):
+            current = _field(viewer, 'currentMessageObject')
+            peer = None if current is None else _field(current.messageOwner, 'peer_id')
+            if peer is not None and int(_field(peer, 'channel_id') or 0) == int(values[1]):
+                changed = [int(values[0].get(index)) for index in range(int(values[0].size()))]
+        elif notice == getattr(self, '_pw_edited_notice', None) and len(values) >= 2 and int(values[0]) == dialog:
+            changed = [int(values[1].get(index).getId()) for index in range(int(values[1].size())) if values[1].get(index) is not None]
+        if changed:
+            for token in state['window'].pending.values():
+                token.setdefault('changed', set()).update(changed)
+        if notice == self._pw_notices[0] and len(values) >= 2:
+            return int(values[0]) == dialog and int(values[1]) == topic
+        if notice == self._pw_notices[1] and len(values) >= 4:
+            return int(values[0]) == dialog and int(values[3]) == guid
+        return False
+
+    def _pw_pump(self, state):
+        if self._pw_live() is not state or not state['ready']:
+            return
+        viewer = state['viewer']()
+        current = _field(viewer, 'currentMessageObject')
+        if current is None:
+            return
+        for side in state['window'].near(int(current.getId())):
+            self._pw_request(state, side)
+
+    def _pw_request(self, state, side):
+        if self._pw_live() is not state or side in state.get('blocked_sides', ()) or side in state.get('retrying', {}):
+            return
+        current = _field(state['viewer'](), 'currentMessageObject')
+        if current is None:
+            return
+        ident = int(current.getId())
+        if state.get('budget_for') != ident:
+            state['budget_for'] = ident
+            state['page_budget'] = {'older': 0, 'newer': 0}
+        window = state['window']
+        if side in window.pending or window.done[side] or window.errors[side] >= 2:
+            return
+        if state['page_budget'][side] >= 4:
+            self._pw_error(state)
+            return
+        token = window.start(side)
+        if token is None:
+            return
+        state['page_budget'][side] += 1
+        try:
+            from java import jint
+            from org.telegram.messenger import MessagesController
+            from org.telegram.tgnet import ConnectionsManager, TLRPC
+            from android_utils import run_on_ui_thread
+            account, dialog, topic, guid = state['key']
+            controller = MessagesController.getInstance(jint(account))
+            peer = controller.getInputPeer(jlong(dialog))
+            if peer is None or str(peer.getClass().getSimpleName()) == 'TL_inputPeerEmpty':
+                raise RuntimeError('input peer unavailable')
+            request = TLRPC.TL_messages_search()
+            request.peer = peer
+            request.q = ''
+            request.filter = TLRPC.TL_inputMessagesFilterPhotoVideo()
+            request.limit = 40
+            request.offset_id = token['boundary']
+            request.add_offset = -40 if side == 'newer' else 0
+            request.min_id = 0
+            request.max_id = 0
+            request.hash = jlong(0)
+            if topic:
+                request.flags |= 2
+                request.top_msg_id = int(topic)
+            manager = ConnectionsManager.getInstance(jint(account))
+            delegate = _PwResponse(self, state, side, token)
+            token['delegate'] = delegate
+            token['request'] = int(manager.sendRequest(request, delegate))
+            manager.bindRequestToGuid(jint(token['request']), jint(guid))
+            run_on_ui_thread(lambda: self._pw_timeout(state, side, token), 15000)
+        except Exception as exc:
+            self._pw_cancel_token(state, token)
+            window.fail(side, token)
+            self.log('[ERR] photo_window_request: %s' % exc)
+            self._pw_error(state)
+
+    def _pw_cancel_token(self, state, token):
+        token.pop('delegate', None)
+        request = int(token.pop('request', 0))
+        if request:
+            try:
+                from org.telegram.tgnet import ConnectionsManager
+                ConnectionsManager.getInstance(state['key'][0]).cancelRequest(request, True)
+            except Exception:
+                self._crit('photo_window_cancel')
+
+    def _pw_timeout(self, state, side, token):
+        if self._pw_live() is not state or state['window'].pending.get(side) is not token:
+            return
+        self._pw_cancel_token(state, token)
+        state['window'].fail(side, token)
+        self._pw_error(state)
+        self._pw_retry(state, side)
+
+    def _pw_retry(self, state, side):
+        if self._pw_live() is not state or state['window'].errors[side] >= 2:
+            return
+        waiting = state.setdefault('retrying', {})
+        if side in waiting:
+            return
+        marker = object()
+        waiting[side] = marker
+        def retry():
+            if self._pw_live() is state and waiting.get(side) is marker:
+                waiting.pop(side)
+                self._pw_pump(state)
+        from android_utils import run_on_ui_thread
+        run_on_ui_thread(retry, 1000)
+
+    def _pw_error(self, state):
+        if self._pw_state is state and not state.get('error_shown'):
+            state['error_shown'] = True
+            self._fp_toast('相邻媒体加载未完成，当前图片已保留')
+
+    def _pw_result(self, state, side, token, response, error):
+        if self._pw_live() is not state or state['window'].pending.get(side) is not token:
+            return
+        if error is not None or response is None or _field(response, 'messages') is None or str(response.getClass().getSimpleName()).endswith('NotModified'):
+            token.pop('delegate', None)
+            token.pop('request', None)
+            state['window'].fail(side, token)
+            self._pw_error(state)
+            code = int(_field(error, 'code') or 0) if error is not None else 0
+            if error is not None and 0 < code < 500:
+                state.setdefault('blocked_sides', set()).add(side)
+            elif error is not None or response is None:
+                self._pw_retry(state, side)
+            return
+        viewer = state['viewer']()
+        if int(_field(viewer, 'animationInProgress') or 0) or _field(viewer, 'imageMoveAnimation') is not None or bool(_field(viewer, 'moving')) or bool(_field(viewer, 'zooming')) or bool(_field(viewer, 'draggingDown')) or int(_field(viewer, 'switchingToIndex') or 0) != int(_field(viewer, 'currentIndex') or 0):
+            from android_utils import run_on_ui_thread
+            run_on_ui_thread(lambda: self._pw_result(state, side, token, response, error), 100)
+            return
+        window = state['window']
+        snapshot = (window.rows, dict(window.cursor), dict(window.done), dict(window.errors), dict(window.pending), list(window.cancelled))
+        try:
+            from org.telegram.messenger import MessagesController, MessageObject, MediaDataController
+            account, dialog, topic, guid = state['key']
+            controller = MessagesController.getInstance(account)
+            users, chats = _field(response, 'users'), _field(response, 'chats')
+            if users is not None:
+                controller.putUsers(users, False)
+            if chats is not None:
+                controller.putChats(chats, False)
+            raw_ids, rows = [], []
+            messages = _field(response, 'messages')
+            for index in range(int(messages.size())):
+                message = messages.get(index)
+                ident = int(message.id)
+                raw_ids.append(ident)
+                if ident <= 0 or ident in token.get('changed', ()) or int(MediaDataController.getMediaType(message)) != 0:
+                    continue
+                obj = MessageObject(account, message, True, False)
+                if int(obj.getDialogId()) == dialog and not bool(obj.isHiddenSensitive()):
+                    rows.append((ident, obj))
+            current = _field(viewer, 'currentMessageObject')
+            live = self._pw_rows(viewer)
+            if current is None:
+                raise RuntimeError('current message unavailable')
+            merged = state['window'].merge(side, token, raw_ids, rows, int(current.getId()), live)
+            token.pop('delegate', None)
+            token.pop('request', None)
+            if merged is None:
+                raise RuntimeError('viewer selection changed')
+            self._pw_apply(state, merged)
+        except Exception as exc:
+            window.rows, window.cursor, window.done, window.errors, window.pending, window.cancelled = snapshot
+            self._pw_cancel_token(state, token)
+            window.fail(side, token)
+            self.log('[ERR] photo_window_result: %s' % exc)
+            self._pw_error(state)
+            return
+        for cancelled in window.cancelled:
+            self._pw_cancel_token(state, cancelled)
+        window.cancelled.clear()
+        self._pw_pump(state)
+
+    def _pw_apply(self, state, merged):
+        viewer = state['viewer']()
+        rows, index = merged
+        values = _field(viewer, 'imagesArr')
+        maps = _field(viewer, 'imagesByIds')
+        names = _field(viewer, 'currentFileNames')
+        original = (self._pw_rows(viewer), int(_field(viewer, 'currentIndex')), int(_field(viewer, 'switchingToIndex')), [names[slot] for slot in range(len(names))])
+        def replace(items, selected, switching):
+            values.clear()
+            for number in range(len(maps)):
+                maps[number].clear()
+            for ident, message in items:
+                values.add(message)
+                maps[0].put(int(ident), message)
+            _set_field(viewer, 'currentIndex', selected)
+            _set_field(viewer, 'switchingToIndex', switching)
+        try:
+            replace(rows, index, index)
+            from java.lang import Integer
+            for slot, item_index in enumerate((index, index + 1, index - 1)):
+                names[slot] = self._pw_methods['getFileName'].invoke(viewer, Integer(item_index))
+            self._pw_methods['setImages'].invoke(viewer)
+            group = _field(viewer, 'groupedPhotosListView')
+            if group is not None:
+                self._pw_methods['fillList'].invoke(group)
+            self._pw_controls(state)
+            container = _field(viewer, 'containerView')
+            if container is not None:
+                container.invalidate()
+        except Exception:
+            replace(*original[:3])
+            for slot, value in enumerate(original[3]):
+                names[slot] = value
+            try:
+                self._pw_methods['setImages'].invoke(viewer)
+                group = _field(viewer, 'groupedPhotosListView')
+                if group is not None:
+                    self._pw_methods['fillList'].invoke(group)
+            except Exception:
+                self._crit('photo_window_restore')
+            raise
+
+    def _pw_close(self, restore=False):
+        state = self._pw_state
+        self._pw_state = None
+        if state is None:
+            return
+        window = state['window']
+        tokens = list(window.pending.values()) + list(window.cancelled)
+        window.pending.clear()
+        window.cancelled.clear()
+        for token in tokens:
+            self._pw_cancel_token(state, token)
+        viewer = state['viewer']()
+        if restore and viewer is not None and self._pw_key(viewer) == state['key']:
+            _set_field(viewer, 'loadingMoreImages', False)
+            _set_field(viewer, 'needSearchImageInArr', False)
+            _set_field(viewer, 'isFirstLoading', False)
 
     def _vgm_ensure(self):
         if self.dex is None or self.dex.clazz is None:
@@ -1237,6 +1993,20 @@ class ScrollToMediaPlugin(BasePlugin):
             return
         ok = 0
         media_ok = False
+        # DEX 原生剧透：一次 setAutoSpoiler 接管全部文本/媒体剧透，性能远优于逐 span hook
+        try:
+            dex = getattr(self, 'dex', None)
+            if dex is not None and dex.loaded and dex.clazz is not None:
+                dex._invoke_bool1('setAutoSpoiler', True)
+                self._as_native = True
+                media_ok = True
+                try:
+                    self._as_batch = dex.clazz.getDeclaredMethod('revealTextSpoilers', Class.forName('java.lang.Object'))
+                except Exception:
+                    self._as_batch = None
+                    self._crit('as_batch_lookup')
+        except Exception:
+            self._crit('as_native')
         try:
             allm = list(cls.getDeclaredMethods())
         except Exception:
@@ -1248,6 +2018,9 @@ class ScrollToMediaPlugin(BasePlugin):
                     ps = m.getParameterTypes()
                     if len(ps) == 0 or str(ps[0].getName()) != 'java.lang.CharSequence':
                         continue
+                elif nm == 'formatRichMessage':
+                    if str(m.getReturnType().getName()) != 'java.lang.CharSequence':
+                        continue
                 elif nm == 'hasMediaSpoilers':
                     if media_ok:
                         continue
@@ -1257,8 +2030,8 @@ class ScrollToMediaPlugin(BasePlugin):
             except Exception:
                 continue
             try:
-                if nm == 'addEntitiesToText':
-                    h = self.hook_method(m, _AsTextHook(self, span_cls, spannable_cls))
+                if nm in ('addEntitiesToText', 'formatRichMessage'):
+                    h = self.hook_method(m, _AsTextHook(self, span_cls, spannable_cls, from_result=(nm == 'formatRichMessage')))
                 else:
                     h = self.hook_method(m, _AsMediaHook(self))
                     media_ok = True
@@ -1267,14 +2040,47 @@ class ScrollToMediaPlugin(BasePlugin):
                     ok += 1
             except Exception:
                 pass
-        if ok:
-            self.log('[AS] install n=%d media=%d' % (ok, 1 if media_ok else 0))
+        # RichMessageLayout 富文本同样处理（from_result）
+        try:
+            rich_cls = Class.forName('org.telegram.messenger.RichMessageLayout')
+            for m in rich_cls.getDeclaredMethods():
+                nm = str(m.getName())
+                ps = m.getParameterTypes()
+                if nm == 'formatText':
+                    if len(ps) not in (1, 2):
+                        continue
+                elif nm == 'formatTextRecording':
+                    if len(ps) != 3:
+                        continue
+                else:
+                    continue
+                if str(m.getReturnType().getName()) != 'java.lang.CharSequence':
+                    continue
+                m.setAccessible(True)
+                try:
+                    h = self.hook_method(m, _AsTextHook(self, span_cls, spannable_cls, from_result=True))
+                    if h is not None:
+                        self._as_hooks.append(h)
+                        ok += 1
+                except Exception:
+                    self._crit('as_rich_hook')
+        except Exception:
+            pass
+        if ok or media_ok:
+            self.log('[AS] install n=%d media=%d native=%d' % (ok, 1 if media_ok else 0, 1 if getattr(self, '_as_native', False) else 0))
         else:
             self._as_tried = False
             self._crit('as_hook')
 
     def _as_uninstall(self):
         self._as_tried = False
+        self._as_batch = None
+        if getattr(self, '_as_native', False):
+            try:
+                self.dex._invoke_bool1('setAutoSpoiler', False)
+                self._as_native = False
+            except Exception:
+                self._crit('as_native_off')
         handles = self._as_hooks
         self._as_hooks = []
         for handle in handles:
@@ -1282,27 +2088,6 @@ class ScrollToMediaPlugin(BasePlugin):
                 self.unhook_method(handle)
             except Exception:
                 pass
-
-    def _fp_mode(self):
-        # 0=关闭 1=仅菜单 2=全面替换；旧键 fwd_pro/replace_forward 自动迁移
-        try:
-            raw = self.get_setting('forward_mode', None)
-        except Exception:
-            raw = None
-        if raw is None:
-            try:
-                if bool(self.get_setting('replace_forward', False)):
-                    return 2
-                if bool(self.get_setting('fwd_pro', False)):
-                    return 1
-            except Exception:
-                pass
-            return 0
-        try:
-            m = int(raw)
-        except Exception:
-            m = 0
-        return m if 0 <= m <= 2 else 0
 
     def _fp_on(self):
         return self._fp_mode() >= 1
@@ -2817,6 +3602,196 @@ class ScrollToMediaPlugin(BasePlugin):
             k = 3
         return k
 
+    # ---- ⑥ 转发回执轻量增强：异步失败窗口方法 ----
+    def _fp_rx_state(self):
+        try:
+            if not hasattr(self, '_fp_rx_batches'):
+                self._fp_rx_batches = {}
+        except Exception:
+            pass
+        try:
+            if not hasattr(self, '_fp_rx_observers'):
+                self._fp_rx_observers = {}
+        except Exception:
+            pass
+        try:
+            if not hasattr(self, '_fp_rx_seq'):
+                self._fp_rx_seq = 0
+        except Exception:
+            pass
+
+    def _fp_rx_key(self, v):
+        # _fp_dids 里 did 是 int（可能是 long 截断值），payload 里是 long；
+        # 统一取低 32 位无符号值比较。
+        try:
+            return int(v) & 0xFFFFFFFF
+        except Exception:
+            return None
+
+    def _fp_rx_did_from_payload(self, obj):
+        # args[0] 通常是 MessageObject / MessageOwner，也可能是纯 int 消息 id；
+        # 逐层尝试提取 did，解析不出来返回 None（退化安全）。
+        try:
+            if obj is None:
+                return None
+            try:
+                v = obj.getDialogId()
+                k = self._fp_rx_key(v)
+                if k is not None:
+                    return k
+            except Exception:
+                pass
+            try:
+                k = self._fp_rx_key(_field(obj, 'dialog_id'))
+                if k is not None:
+                    return k
+            except Exception:
+                pass
+            try:
+                owner = _field(obj, 'messageOwner')
+                k = self._fp_rx_key(_field(owner, 'dialog_id'))
+                if k is not None:
+                    return k
+            except Exception:
+                pass
+            try:
+                k = self._fp_rx_key(_field(obj, 'did'))
+                if k is not None:
+                    return k
+            except Exception:
+                pass
+        except Exception:
+            pass
+        return None
+
+    def _fp_rx_ensure_observer(self, acc):
+        # per-account 单例 observer，懒注册；失败静默跳过。
+        try:
+            if not _FP_RX_BASE_OK:
+                return False
+            acc = int(acc)
+            self._fp_rx_state()
+            if acc in self._fp_rx_observers:
+                return True
+            from org.telegram.messenger import NotificationCenter
+            nc = NotificationCenter.getInstance(acc)
+            observer = _FpRxObserver(self)
+            nc.addObserver(observer, NotificationCenter.messageSendError)
+            self._fp_rx_observers[acc] = (nc, observer)
+            return True
+        except Exception:
+            return False
+
+    def _fp_rx_remove_observer(self, acc):
+        try:
+            pair = self._fp_rx_observers.pop(int(acc), None)
+            if pair is None:
+                return
+            nc, observer = pair
+            try:
+                from org.telegram.messenger import NotificationCenter
+                nc.removeObserver(observer, NotificationCenter.messageSendError)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _fp_rx_start(self, acc, dids):
+        # 转发后开 9 秒窗口收集本次 dids 的服务端拒绝。
+        try:
+            if getattr(self, '_unloaded', False):
+                return
+            self._fp_rx_state()
+            acc = int(acc)
+            keys = set()
+            for d in dids:
+                k = self._fp_rx_key(d)
+                if k is not None:
+                    keys.add(k)
+            if not keys:
+                return
+            if not self._fp_rx_ensure_observer(acc):
+                return
+            self._fp_rx_seq = int(getattr(self, '_fp_rx_seq', 0) or 0) + 1
+            bid = self._fp_rx_seq
+            self._fp_rx_batches[bid] = {
+                'acc': acc, 'dids': keys, 'fail': set(),
+            }
+            try:
+                from org.telegram.messenger import AndroidUtilities
+                AndroidUtilities.runOnUIThread(
+                    _JfRunner(self, lambda b=bid: self._fp_rx_close(b)), 9000)
+            except Exception:
+                # 调度不了定时器就立即关闭（退化安全，不影响转发主干）
+                try:
+                    self._fp_rx_close(bid)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _fp_rx_hit(self, acc, didkey):
+        try:
+            self._fp_rx_state()
+            k = self._fp_rx_key(didkey)
+            if k is None:
+                return
+            for bid, batch in list(self._fp_rx_batches.items()):
+                try:
+                    if int(batch.get('acc', -1)) != int(acc):
+                        continue
+                    if k in batch.get('dids', ()):
+                        batch.setdefault('fail', set()).add(k)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _fp_rx_close(self, bid):
+        try:
+            if getattr(self, '_unloaded', False):
+                return
+            self._fp_rx_state()
+            batch = self._fp_rx_batches.pop(bid, None)
+            if not batch:
+                return
+            m = len(batch.get('fail') or ())
+            if m > 0:
+                try:
+                    self._fp_toast('有 %d 个对话发送失败（服务端拒绝）' % int(m))
+                except Exception:
+                    pass
+            # 该账户最后一个窗口结束 -> 移除 observer（窗口结束自动 removeObserver）
+            acc = int(batch.get('acc', -1))
+            remaining = False
+            for b in self._fp_rx_batches.values():
+                try:
+                    if int(b.get('acc', -1)) == acc:
+                        remaining = True
+                        break
+                except Exception:
+                    pass
+            if not remaining:
+                self._fp_rx_remove_observer(acc)
+        except Exception:
+            pass
+
+    def _fp_rx_uninstall_all(self):
+        # on_plugin_unload 调用：清空批次 + removeObserver 全部。
+        try:
+            self._fp_rx_batches = {}
+        except Exception:
+            pass
+        try:
+            for acc in list(getattr(self, '_fp_rx_observers', {}).keys()):
+                try:
+                    self._fp_rx_remove_observer(acc)
+                except Exception:
+                    pass
+            self._fp_rx_observers = {}
+        except Exception:
+            pass
+
     def _fp_done_tip(self, n=1):
         mode = self._fp_tip_mode()
         if mode <= 0:
@@ -4095,8 +5070,11 @@ class ScrollToMediaPlugin(BasePlugin):
             sent = False
         if sent:
             self._fp_done_tip(sent)
-            if int(getattr(self, '_fp_send_fail', 0) or 0):
-                self._fp_toast('%d 个对话发送失败' % int(self._fp_send_fail))
+            _rx_fail = int(getattr(self, '_fp_send_fail', 0) or 0)
+            if _rx_fail:
+                _rx_ok = int(sent or 0)
+                self._fp_toast('成功 %d / 失败 %d（共 %d 个对话）'
+                               % (_rx_ok, _rx_fail, _rx_ok + _rx_fail))
             try:
                 alert.dismiss()
             except Exception:
@@ -4545,6 +5523,11 @@ class ScrollToMediaPlugin(BasePlugin):
                 fail += 1
                 self.log('[ERR] fp_send did=%s %s' % (str(did), str(e)[:100]))
         self._fp_send_fail = fail
+        try:
+            if sent > 0 and dids:
+                self._fp_rx_start(acc, dids)
+        except Exception:
+            pass
         return sent
 
     def _fp_path_of(self, mo, doc, acc):
@@ -4622,7 +5605,19 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             pass
         try:
+            self._vdp_ensure()
+        except Exception:
+            pass
+        try:
             self._vgm_ensure()
+        except Exception:
+            pass
+        try:
+            self._pw_ensure()
+        except Exception:
+            self._crit('photo_window_install')
+        try:
+            self._hfa_ensure()
         except Exception:
             pass
         try:
@@ -4646,6 +5641,10 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             pass
         try:
+            self._fp_rx_state()
+        except Exception:
+            pass
+        try:
             self._vq_apply()
         except Exception:
             pass
@@ -4661,7 +5660,19 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             pass
         try:
+            self._vdp_uninstall()
+        except Exception:
+            pass
+        try:
             self._vgm_uninstall()
+        except Exception:
+            pass
+        try:
+            self._pw_uninstall()
+        except Exception:
+            pass
+        try:
+            self._hfa_uninstall()
         except Exception:
             pass
         try:
@@ -4670,6 +5681,10 @@ class ScrollToMediaPlugin(BasePlugin):
             pass
         try:
             self._fp_uninstall()
+        except Exception:
+            pass
+        try:
+            self._fp_rx_uninstall_all()
         except Exception:
             pass
         try:
@@ -4724,6 +5739,461 @@ class ScrollToMediaPlugin(BasePlugin):
             pass
 
 
+    def _hfa_ensure(self):
+        mask = (int(bool(self.get_setting('hide_assigned_channels', False)))
+                | int(bool(self.get_setting('hide_assigned_groups', False))) << 1
+                | int(bool(self.get_setting('hide_assigned_bots', False))) << 2)
+        changed = mask != getattr(self, '_hfa_mask', 0)
+        self._hfa_mask = mask
+        enabled = not getattr(self, '_unloaded', False) and mask != 0
+        if not enabled:
+            self._hfa_uninstall()
+            return
+        if getattr(self, '_hfa_hooks', None):
+            if changed:
+                self._hfa_refresh()
+            return
+        self._hfa_native = None
+        self._hfa_hooks = []
+        try:
+            from java.lang import Class
+            if self.dex is None or self.dex.clazz is None:
+                raise RuntimeError('native list core unavailable')
+            for method in self.dex.clazz.getDeclaredMethods():
+                if str(method.getName()) == 'filterAssignedDialogs' and [str(kind.getName()) for kind in method.getParameterTypes()] == ['java.lang.Object', 'java.lang.Object', 'java.util.ArrayList', 'int']:
+                    method.setAccessible(True)
+                    self._hfa_native = method
+                    break
+            if self._hfa_native is None:
+                raise RuntimeError('native list bridge unavailable')
+            cls = Class.forName('org.telegram.ui.DialogsActivity')
+            for method in cls.getDeclaredMethods():
+                if str(method.getName()) != 'getDialogsArray' or [str(kind.getName()) for kind in method.getParameterTypes()] != ['int', 'int', 'int', 'boolean']:
+                    continue
+                method.setAccessible(True)
+                handle = self.hook_method(method, _HideAssignedAllHook(self))
+                if handle is not None:
+                    self._hfa_hooks.append(handle)
+            if len(self._hfa_hooks) != 1:
+                raise RuntimeError('incomplete list hook')
+            self._hfa_enabled = True
+            self._hfa_refresh()
+        except Exception:
+            self._hfa_uninstall()
+            self._hook_warn('hide_assigned_install', '隐藏已分配聊天：列表钩子安装失败')
+
+    def _hfa_uninstall(self):
+        enabled = getattr(self, '_hfa_enabled', False)
+        self._hfa_enabled = False
+        handles = getattr(self, '_hfa_hooks', [])
+        self._hfa_hooks = []
+        self._hfa_native = None
+        for handle in handles:
+            try:
+                self.unhook_method(handle)
+            except Exception:
+                self._crit('hide_assigned_unhook')
+        if enabled:
+            self._hfa_refresh()
+
+    def _hfa_refresh(self):
+        try:
+            from org.telegram.messenger import UserConfig, NotificationCenter
+            for account in range(int(UserConfig.MAX_ACCOUNT_COUNT)):
+                if UserConfig.getInstance(account).isClientActivated():
+                    NotificationCenter.getInstance(account).postNotificationName(int(NotificationCenter.dialogsNeedReload))
+        except Exception:
+            self._crit('hide_assigned_refresh')
+
+    def _hfa_filter(self, fragment, args, rows):
+        if not getattr(self, '_hfa_enabled', False) or getattr(self, '_unloaded', False) or rows is None:
+            return rows
+        try:
+            if len(args) != 4 or int(args[1]) != 0 or int(args[2]) != 0 or bool(args[3]):
+                return rows
+            only_select = _field(fragment, 'onlySelect')
+            initial_type = _field(fragment, 'initialDialogsType')
+            if only_select is None or bool(only_select) or initial_type is None or int(initial_type) != 0:
+                return rows
+            if int(rows.size()) == 0:
+                return rows
+            from java.lang import Integer
+            from org.telegram.messenger import AccountInstance, MessagesController
+            account = int(args[0])
+            result = self._hfa_native.invoke(None, [MessagesController.getInstance(account), AccountInstance.getInstance(account), rows, Integer(self._hfa_mask)])
+            if int(result[1]) > 0:
+                self._crit('hide_assigned_membership')
+            return result[0]
+        except Exception:
+            self._crit('hide_assigned_filter')
+            return rows
+
+    def _jf_all_on(self):
+        try:
+            return bool(self.get_setting('join_folder_all', False))
+        except Exception:
+            return False
+
+    def _jf_multi_select(self):
+        try:
+            return bool(self.get_setting('join_folder_multi_select', False))
+        except Exception:
+            return False
+
+    def _jf_filter_checked(self, filt, did, account):
+        try:
+            if self._jf_is_arch(filt):
+                from java import jlong
+                from org.telegram.messenger import MessagesController
+                dialog = MessagesController.getInstance(account).getDialog(jlong(did))
+                if dialog is None:
+                    raise ValueError('dialog unavailable')
+                return int(_field(dialog, 'folder_id') or 0) == 1
+            from java import jlong
+            from org.telegram.messenger import AccountInstance
+            return bool(filt.includesDialog(AccountInstance.getInstance(account), jlong(did)))
+        except Exception:
+            raise
+
+    def _jf_sheet_dids(self, sheet):
+        selected = self._jf_get(sheet, 'selectedDialogs')
+        if selected is None:
+            return []
+        out = []
+        seen = set()
+        try:
+            for i in range(int(selected.size())):
+                did = int(selected.get(i))
+                if did and did not in seen:
+                    seen.add(did)
+                    out.append(did)
+        except Exception:
+            return []
+        return out
+
+    def _jf_seed_selection(self, sheet, did, account, archive_default=False):
+        values = {}
+        initial = {}
+        initial_by_dialog = {}
+        touched = set()
+        filters = {}
+        if isinstance(did, (list, tuple)):
+            dids = [int(value) for value in did if int(value)]
+        else:
+            dids = [int(did)]
+        if not dids:
+            return None
+        try:
+            rows = self._jf_get(sheet, 'dialogFilters')
+            if rows is None:
+                raise ValueError('filters unavailable')
+            for i in range(int(rows.size())):
+                filt = rows.get(i)
+                fid = int(self._jf_get(filt, 'id') or 0)
+                if fid <= 0:
+                    continue
+                states = {value: bool(self._jf_filter_checked(filt, value, account)) for value in dids}
+                current = any(states.values())
+                filters[fid] = filt
+                initial[fid] = current
+                initial_by_dialog[fid] = states
+                values[fid] = current
+        except Exception:
+            self._jf_err('seedselect')
+            return None
+        if archive_default and 1 in values:
+            values[1] = True
+            touched.add(1)
+        return {'sheet': sheet, 'dids': dids, 'did': dids[0], 'account': int(account), 'frag': None, 'values': values, 'initial': initial, 'initial_by_dialog': initial_by_dialog, 'touched': touched, 'filters': filters, 'adapter': None, 'closing': False}
+
+    def _jf_click_ensure(self):
+        if getattr(self, '_jf_click_hooked', False):
+            return
+        self._jf_click_hooks = getattr(self, '_jf_click_hooks', [])
+        try:
+            from java.lang import Class
+            cls = Class.forName('org.telegram.ui.Components.FiltersListBottomSheet')
+            for method in cls.getDeclaredMethods():
+                if str(method.getName()) != 'lambda$new$0':
+                    continue
+                if len(method.getParameterTypes()) != 2:
+                    continue
+                method.setAccessible(True)
+                hook = self.hook_method(method, _JfClickHook(self))
+                if hook is not None:
+                    self._jf_click_hooks.append(hook)
+        except Exception:
+            self._jf_err('click-hook')
+        self._jf_click_hooked = bool(self._jf_click_hooks)
+        self.log('[JF] click hooks=%d' % len(self._jf_click_hooks))
+
+    def _jf_click(self, sheet, cell, index):
+        if not self._jf_multi_select():
+            return False
+        selection = getattr(self, '_jf_selection', None)
+        if selection is None or sheet != selection.get('sheet'):
+            return False
+        try:
+            adapter = self._jf_get(sheet, 'adapter')
+            if selection.get('adapter') is None:
+                selection['adapter'] = adapter
+            filt = adapter.getItem(int(index)) if adapter is not None else None
+            fid = int(self._jf_get(filt, 'id') or 0) if filt is not None else 0
+            if fid <= 0 or fid not in selection['values']:
+                return False
+            value = not bool(selection['values'][fid])
+            selection['values'][fid] = value
+            selection.setdefault('touched', set()).add(fid)
+            if fid == 1 and sheet == getattr(self, '_jf_arch_sheet', None):
+                self._jf_arch_pending = None
+            ignore = self._jf_get(sheet, 'ignoreLayout')
+            guarded = ignore is not None and self._jf_put(sheet, 'ignoreLayout', True)
+            try:
+                try:
+                    cell.setChecked(value)
+                except Exception:
+                    try:
+                        from java import jboolean
+                        cell.setChecked(jboolean(value))
+                    except Exception:
+                        pass
+            finally:
+                if guarded:
+                    self._jf_put(sheet, 'ignoreLayout', bool(ignore))
+            self.log('[JF] select fid=%d on=%d' % (fid, 1 if value else 0))
+            return True
+        except Exception:
+            self._jf_err('click-state')
+            return False
+
+    def _jf_bind_ensure(self):
+        if getattr(self, '_jf_bind_hooked', False):
+            return
+        self._jf_bind_hooks = getattr(self, '_jf_bind_hooks', [])
+        try:
+            from java.lang import Class
+            cls = Class.forName('org.telegram.ui.Components.FiltersListBottomSheet$ListAdapter')
+            for method in cls.getDeclaredMethods():
+                if str(method.getName()) != 'onBindViewHolder':
+                    continue
+                method.setAccessible(True)
+                hook = self.hook_method(method, _JfBindHook(self))
+                if hook is not None:
+                    self._jf_bind_hooks.append(hook)
+        except Exception:
+            self._jf_err('bind-hook')
+        self._jf_bind_hooked = bool(self._jf_bind_hooks)
+        self.log('[JF] bind hooks=%d' % len(self._jf_bind_hooks))
+
+    def _jf_bind(self, adapter, holder, index):
+        if not self._jf_multi_select():
+            return
+        selection = getattr(self, '_jf_selection', None)
+        if selection is None or adapter != selection.get('adapter'):
+            return
+        try:
+            filt = adapter.getItem(int(index))
+            fid = int(self._jf_get(filt, 'id') or 0)
+            if fid not in selection['values']:
+                return
+            cell = self._jf_get(holder, 'itemView')
+            if cell is None:
+                cell = getattr(holder, 'itemView', None)
+            if cell is not None:
+                cell.setChecked(bool(selection['values'][fid]))
+        except Exception:
+            self._jf_err('bind-state')
+
+    def _jf_commit_selection(self, selection):
+        items = []
+        dids = selection.get('dids') or [selection['did']]
+        for fid, value in selection.get('values', {}).items():
+            initial = bool(selection.get('initial', {}).get(fid, False))
+            if fid not in selection.get('touched', ()) and bool(value) == initial:
+                continue
+            filt = selection.get('filters', {}).get(fid)
+            if filt is not None:
+                states = selection.get('initial_by_dialog', {}).get(fid, {})
+                for did in dids:
+                    if bool(states.get(did, initial)) != bool(value):
+                        items.append((int(did), int(fid), filt, bool(value)))
+        batch = {'items': items, 'index': 0, 'active': False,
+                 'did': int(dids[0]), 'account': int(selection['account']),
+                 'frag': selection.get('frag')}
+        self.log('[JF] commit n=%d dids=%d' % (len(items), len(dids)))
+        if not items:
+            return
+        if getattr(self, '_jf_batch', None) is None:
+            self._jf_batch = batch
+            self._jf_batch_next()
+        else:
+            queue = getattr(self, '_jf_batches', None)
+            if queue is None:
+                queue = []
+                self._jf_batches = queue
+            queue.append(batch)
+
+    def _jf_batch_advance(self, batch):
+        if batch is None or batch is not getattr(self, '_jf_batch', None):
+            return
+        if not batch.get('active'):
+            return
+        batch['active'] = False
+        self._jf_post(self._jf_batch_next, None, 250)
+
+    def _jf_batch_next(self):
+        batch = getattr(self, '_jf_batch', None)
+        if batch is None or getattr(self, '_unloaded', False) or batch.get('active'):
+            return
+        if int(batch['account']) in getattr(self, '_jf_rload', {}):
+            return
+        items = batch.get('items', [])
+        index = int(batch.get('index', 0))
+        if index >= len(items):
+            queue = getattr(self, '_jf_batches', None) or []
+            self._jf_batch = queue.pop(0) if queue else None
+            self.log('[JF] batch done')
+            if self._jf_batch is not None:
+                self._jf_batch_next()
+            return
+        did, fid, filt, want = items[index]
+        batch['index'] = index + 1
+        batch['active'] = True
+        account = int(batch['account'])
+        frag = batch.get('frag')
+        if fid == 1:
+            self._jf_archive_did(did, account, want, batch=batch)
+            return
+        if want:
+            if not self._jf_limit(frag, filt, [did]):
+                batch['active'] = False
+                self._jf_post(self._jf_batch_next, None, 250)
+                return
+            self._jf_apply(did, filt, account, frag, batch=batch)
+        else:
+            self._jf_unpick(did, filt, account, frag, batch=batch)
+
+    def _jf_enqueue_notice(self, did, filt, account, added, batch=None):
+        queue = getattr(self, '_jf_notice_queue', None)
+        if queue is None:
+            queue = []
+            self._jf_notice_queue = queue
+        queue.append((int(did), filt, int(account), bool(added), batch))
+        self._jf_notice_next()
+
+    def _jf_notice_next(self):
+        if getattr(self, '_unloaded', False) or getattr(self, '_jf_notice_running', False):
+            return
+        queue = getattr(self, '_jf_notice_queue', None) or []
+        if not queue:
+            return
+        item = queue.pop(0)
+        did, filt, account, added, batch = item
+        self._jf_notice_view = None
+        shown = self._jf_notice(did, filt, account, added)
+        if not shown:
+            if batch is not None:
+                self._jf_batch_advance(batch)
+            self._jf_post(self._jf_notice_next, None, 0)
+            return
+        self._jf_notice_running = True
+        self._jf_notice_deadline = time.monotonic() + 15.0
+        self._jf_post(lambda item=item: self._jf_notice_wait(item), None, 300)
+
+    def _jf_notice_wait(self, item):
+        if getattr(self, '_unloaded', False):
+            return
+        shown = False
+        try:
+            view = getattr(self, '_jf_notice_view', None)
+            if view is not None:
+                shown = bool(_field(view, 'isShown'))
+                if not shown:
+                    try:
+                        shown = int(view.getVisibility()) == 0
+                    except Exception:
+                        pass
+        except Exception:
+            shown = False
+        if shown and time.monotonic() < getattr(self, '_jf_notice_deadline', 0.0):
+            self._jf_post(lambda item=item: self._jf_notice_wait(item), None, 300)
+            return
+        if shown:
+            self.log('[JF] notice wait expired')
+        self._jf_notice_running = False
+        self._jf_notice_view = None
+        batch = item[4]
+        if batch is not None:
+            self._jf_batch_advance(batch)
+        self._jf_notice_next()
+
+    def _jf_notice(self, did, filt, account, added):
+        if (getattr(self, '_unloaded', False) or
+                not (self._jf_wanted() or self._jf_multi_select())):
+            return False
+        try:
+            from client_utils import get_last_fragment
+            from java import jint, jlong
+            from java.lang import Integer
+            current = get_last_fragment()
+            if current is None:
+                return False
+            candidates = [current]
+            try:
+                dialogs = _field(current, 'dialogsActivity')
+                if dialogs is None:
+                    dialogs = current.getDialogsActivity()
+                if dialogs is not None and dialogs != current:
+                    candidates.insert(0, dialogs)
+            except Exception:
+                pass
+            for frag in candidates:
+                try:
+                    try:
+                        frag_account = int(frag.getCurrentAccount())
+                    except Exception:
+                        frag_account = int(_field(frag, 'currentAccount'))
+                    if frag_account != int(account):
+                        continue
+                    if frag.isFinishing() or frag.getParentActivity() is None:
+                        continue
+                    root = frag.getFragmentView()
+                    if root is None or not root.isAttachedToWindow():
+                        continue
+                    get_view = getattr(frag, 'getUndoView', None)
+                    if get_view is None:
+                        continue
+                    view = get_view()
+                    if view is None or int(_field(view, 'currentAccount')) != int(account):
+                        continue
+                    view.showWithAction(jlong(did), jint(20 if added else 21),
+                                        Integer(1), filt, None, None)
+                    self._jf_notice_view = view
+                    return True
+                except Exception:
+                    continue
+            return False
+        except Exception:
+            self._jf_err('notice')
+            return False
+
+    def _jf_reload_done(self, account, state, success):
+        pending = getattr(self, '_jf_rload', {})
+        if pending.get(account) is not state:
+            return
+        pending.pop(account, None)
+        if success:
+            self._jf_sheet_sync()
+        else:
+            self._fp_toast('文件夹远端同步未完成，请稍后检查归属')
+        self.log('[JF] reload account=%d ok=%d' % (account, 1 if success else 0))
+        for callback in state['callbacks']:
+            try:
+                callback(bool(success))
+            except Exception:
+                self._jf_err('reload-callback')
+        self._jf_post(self._jf_batch_next, None, 250)
+
     def _jf_wanted(self):
         try:
             return bool(self.get_setting('join_folder', False))
@@ -4738,7 +6208,12 @@ class ScrollToMediaPlugin(BasePlugin):
 
     def _jf_ensure(self):
         try:
-            if self._jf_wanted() or self._jf_archive_on():
+            if not self._jf_multi_select() and getattr(self, '_jf_selection', None) is not None:
+                self._jf_selection = None
+                self._jf_state = None
+                self._jf_arch_pending = None
+            if (self._jf_wanted() or self._jf_multi_select() or
+                    self._jf_archive_on() or self._jf_all_on()):
                 self._jf_install()
             else:
                 self._jf_uninstall()
@@ -4799,6 +6274,14 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             pass
         try:
+            self._jf_click_ensure()
+        except Exception:
+            pass
+        try:
+            self._jf_bind_ensure()
+        except Exception:
+            pass
+        try:
             self._jf_cell_ensure()
         except Exception:
             pass
@@ -4810,7 +6293,13 @@ class ScrollToMediaPlugin(BasePlugin):
         self._jf_pending = {}
         self._jf_inflight = {}
         self._jf_verify_wait = {}
-        self._jf_rload = set()
+        self._jf_selection = None
+        self._jf_batch = None
+        self._jf_batches = []
+        self._jf_notice_queue = []
+        self._jf_notice_running = False
+        self._jf_notice_view = None
+        self._jf_rload = {}
         self._jf_rbk = {}
         self._jf_rtr = {}
         self._jf_ops = {}
@@ -4818,6 +6307,20 @@ class ScrollToMediaPlugin(BasePlugin):
         self._jf_psched = False
         self._jf_sheet = None
         self._jf_arch_sheet = None
+        for h in (getattr(self, '_jf_click_hooks', None) or []):
+            try:
+                self.unhook_method(h)
+            except Exception:
+                pass
+        self._jf_click_hooks = []
+        self._jf_click_hooked = False
+        for h in (getattr(self, '_jf_bind_hooks', None) or []):
+            try:
+                self.unhook_method(h)
+            except Exception:
+                pass
+        self._jf_bind_hooks = []
+        self._jf_bind_hooked = False
         handles = self._jf_hooks
         self._jf_hooks = []
         for h in handles:
@@ -4991,6 +6494,7 @@ class ScrollToMediaPlugin(BasePlugin):
             ids = JArrayList()
             ids.add(JLong(did))
             self._jf_state = (did, account, frag)
+            self._jf_selection = None
             self._jf_arch_pending = None
             try:
                 self._jf_fix_text(frag, False)
@@ -5094,6 +6598,38 @@ class ScrollToMediaPlugin(BasePlugin):
                 self.log('[JF] arch on n=%d id=%d' % (int(lst.size()), int(self._jf_get(f, 'id'))))
         except Exception:
             self._jf_err('archrow')
+
+    def _jf_all_row(self, sheet):
+        if not self._jf_all_on():
+            return
+        try:
+            from java.util import ArrayList as JArrayList
+            from org.telegram.messenger.support import LongSparseIntArray
+            lst = self._jf_get(sheet, 'dialogFilters')
+            if lst is None:
+                return
+            for i in range(int(lst.size())):
+                try:
+                    if int(self._jf_get(lst.get(i), 'id')) == JF_ALL_ID:
+                        return
+                except Exception:
+                    continue
+            f = jclass('org.telegram.messenger.MessagesController$DialogFilter')()
+            self._jf_put(f, 'id', JF_ALL_ID)
+            self._jf_put(f, 'name', '所有文件夹（不归类）')
+            self._jf_put(f, 'flags', 0)
+            self._jf_put(f, 'color', 0)
+            self._jf_put(f, 'emoticon', '')
+            self._jf_put(f, 'alwaysShow', JArrayList())
+            self._jf_put(f, 'neverShow', JArrayList())
+            self._jf_put(f, 'pinnedDialogs', LongSparseIntArray())
+            lst.add(0, f)
+            ad = self._jf_get(sheet, 'adapter')
+            if ad is not None:
+                ad.notifyDataSetChanged()
+            self.log('[JF] all row on n=%d' % int(lst.size()))
+        except Exception:
+            self._jf_err('allrow')
 
     def _jf_arch_seeded(self, sheet):
         from java.util import ArrayList as JArrayList
@@ -5267,6 +6803,16 @@ class ScrollToMediaPlugin(BasePlugin):
         self.log('[JF] dismiss hooks=%d' % len(self._jf_dismiss_hooks))
 
     def _jf_after_dismiss(self, sheet):
+        selection = getattr(self, '_jf_selection', None)
+        if (self._jf_multi_select() and selection is not None and
+                sheet == selection.get('sheet')):
+            self._jf_selection = None
+            self._jf_sheet = None
+            self._jf_state = None
+            self._jf_arch_pending = None
+            self._jf_arch_sheet = None
+            self._jf_commit_selection(selection)
+            return
         if sheet != getattr(self, '_jf_arch_sheet', None):
             return
         pend = getattr(self, '_jf_arch_pending', None)
@@ -5308,16 +6854,47 @@ class ScrollToMediaPlugin(BasePlugin):
 
 
     def _jf_sheet_delegate(self, sheet):
+        join_sheet = getattr(self, '_jf_sheet', None)
         try:
             self._jf_sheet = sheet
         except Exception:
             pass
-        if not self._jf_archive_on():
-            return
+        if self._jf_archive_on():
+            try:
+                self._jf_arch_row(sheet)
+            except Exception:
+                pass
+        if self._jf_all_on():
+            try:
+                self._jf_all_row(sheet)
+            except Exception:
+                pass
         try:
-            self._jf_arch_row(sheet)
+            if self._jf_multi_select() and getattr(self, '_jf_selection', None) is None:
+                state = getattr(self, '_jf_state', None)
+                if (state is not None and self._jf_wanted() and
+                        (sheet is join_sheet or sheet == join_sheet)):
+                    dids = [int(state[0])]
+                    account = int(state[1])
+                    frag = state[2]
+                else:
+                    dids = self._jf_sheet_dids(sheet)
+                    account = self._jf_sheet_account(sheet)
+                    frag = self._jf_get(sheet, 'fragment')
+                if not dids:
+                    raise ValueError('selected dialogs unavailable')
+                selection = self._jf_seed_selection(
+                    sheet, dids, account,
+                    bool(getattr(self, '_jf_arch_default_on', False)))
+                if selection is None:
+                    raise ValueError('selection seed unavailable')
+                selection['frag'] = frag
+                selection['adapter'] = self._jf_get(sheet, 'adapter')
+                self._jf_selection = selection
         except Exception:
-            pass
+            self._jf_err('seed-sheet')
+        if not (self._jf_archive_on() or self._jf_multi_select()):
+            return
         try:
             d = self._jf_get(sheet, 'delegate')
             if d is None:
@@ -5479,6 +7056,12 @@ class ScrollToMediaPlugin(BasePlugin):
             except Exception:
                 fid = 0
         self.log('[JF] pick id=%d' % fid)
+        if fid == JF_ALL_ID:
+            self._jf_arch_pending = None
+            sel = getattr(self, '_jf_selection', None)
+            targets = list(sel['dids']) if sel is not None and sel.get('dids') else [did]
+            self._jf_post(lambda: self._jf_clear_all(targets, account, frag), frag)
+            return
         if filt is None or fid <= 0:
             self._jf_create(frag, [did])
             return
@@ -5496,6 +7079,50 @@ class ScrollToMediaPlugin(BasePlugin):
             except Exception:
                 pass
             self._jf_post(lambda: self._jf_apply(did, filt, account, frag), frag)
+
+    def _jf_clear_all(self, dids, account, frag):
+        if isinstance(dids, (list, tuple)):
+            targets = [int(d) for d in dids if int(d)]
+        else:
+            targets = [int(dids)]
+        if not targets:
+            return
+        k = 0
+        for did in targets:
+            real = self._jf_one_did(did, account) or did
+            # 1) 若处于归档，先移出归档
+            try:
+                from java import jlong
+                from org.telegram.messenger import MessagesController
+                dlg = MessagesController.getInstance(account).getDialog(jlong(real))
+                if dlg is not None and int(_field(dlg, 'folder_id') or 0) == 1:
+                    self._jf_archive_did(real, account, False)
+            except Exception:
+                pass
+            # 2) 从所有自定义文件夹移出（含 neverShow 排除）
+            try:
+                from org.telegram.messenger import MessagesController
+                fl = MessagesController.getInstance(account).getDialogFilters()
+                for i in range(int(fl.size())):
+                    f = fl.get(i)
+                    try:
+                        if int(self._jf_get(f, 'id') or 0) <= 0:
+                            continue
+                        contained = (self._jf_has(self._jf_get(f, 'alwaysShow'), real) or
+                                     self._jf_has(self._jf_get(f, 'neverShow'), real) or
+                                     self._jf_rule_hit(f, real, account))
+                        if contained:
+                            self._jf_post(
+                                lambda ff=f, r=real: self._jf_member(r, ff, account, False, frag),
+                                frag, 250 + k * 600)
+                            k += 1
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+        self._jf_reload(account)
+        self._fp_toast('已移至「所有文件夹」（不归类）')
+        self.log('[JF] clear-all dids=%d ops=%d' % (len(targets), k))
 
     def _jf_post(self, fn, frag=None, delay=250):
         epoch = getattr(self, '_jf_epoch', 0)
@@ -5960,8 +7587,10 @@ class ScrollToMediaPlugin(BasePlugin):
             pass
 
     def _jf_rollback(self, tid, did, account, why, generation=None):
+        saved = self._jf_rbk_pop(self._jf_key(tid, did, account, generation))
+        batch = saved.get('batch') if isinstance(saved, dict) else None
         try:
-            snap = self._jf_rbk_pop(self._jf_key(tid, did, account, generation))
+            snap = saved
             if snap is None:
                 return
             filt = self._jf_filter_by_id(account, tid)
@@ -6000,23 +7629,28 @@ class ScrollToMediaPlugin(BasePlugin):
                 self._jf_err('rollback-store')
             self.log('[JF] rollback id=%d did=%d why=%s' % (tid, did, why))
             self._jf_sheet_sync()
-            self._jf_reload(account)
             self._fp_toast('文件夹未保存成功（%s），已还原' % why)
         except Exception:
             self._jf_err('rollback')
-    def _jf_reload(self, account):
+        finally:
+            self._jf_reload(account, lambda ok: self._jf_batch_advance(batch))
+    def _jf_reload(self, account, done=None):
         try:
+            account = int(account)
             pending = getattr(self, '_jf_rload', None)
             if pending is None:
-                pending = set()
+                pending = {}
                 self._jf_rload = pending
-            account = int(account)
             if account in pending:
+                if done is not None:
+                    pending[account]['callbacks'].append(done)
                 return
-            pending.add(account)
+            state = {'callbacks': [done] if done is not None else []}
+            pending[account] = state
 
             def run():
-                pending.discard(account)
+                if pending.get(account) is not state:
+                    return
                 ok = False
                 try:
                     from org.telegram.messenger import MessagesController
@@ -6027,16 +7661,18 @@ class ScrollToMediaPlugin(BasePlugin):
                         ok = True
                 except Exception:
                     ok = False
-                if ok:
-                    return
-                try:
-                    from org.telegram.messenger import NotificationCenter
-                    nc = NotificationCenter.getInstance(account)
-                    nc.postNotificationName(int(getattr(NotificationCenter, 'dialogFiltersUpdated')))
-                except Exception:
-                    self._jf_err('reload')
+                if not ok:
+                    try:
+                        from org.telegram.messenger import NotificationCenter
+                        nc = NotificationCenter.getInstance(account)
+                        nc.postNotificationName(int(getattr(NotificationCenter, 'dialogFiltersUpdated')))
+                        ok = True
+                    except Exception:
+                        self._jf_err('reload')
+                self._jf_reload_done(account, state, ok)
 
             self._jf_post(run, None, 700)
+            self._jf_post(lambda: self._jf_reload_done(account, state, False), None, 20000)
         except Exception:
             self._jf_err('reloadsched')
     def _jf_retry(self, tid, did, op, account, why, generation=None):
@@ -6052,7 +7688,7 @@ class ScrollToMediaPlugin(BasePlugin):
             self._jf_post(lambda: self._jf_filter_verify(tid, did, op, account, key[3]), None, 3000)
             return
         self._jf_rollback(tid, did, account, why, key[3])
-    def _jf_member(self, did, filt, account, want, frag=None):
+    def _jf_member(self, did, filt, account, want, frag=None, batch=None):
         try:
             from java.lang import Long as JLong
             from java.util import ArrayList as JArrayList
@@ -6066,6 +7702,8 @@ class ScrollToMediaPlugin(BasePlugin):
                 if latest is not None:
                     filt = latest
             if tid <= 0 or getattr(self, '_unloaded', False):
+                if batch is not None:
+                    self._jf_batch_advance(batch)
                 return
             base = (int(account), tid, int(did))
             old_key = self._jf_key(tid, did, account)
@@ -6073,6 +7711,8 @@ class ScrollToMediaPlugin(BasePlugin):
             if snap is None:
                 snap = self._jf_snap(filt, did)
             if snap is None:
+                if batch is not None:
+                    self._jf_batch_advance(batch)
                 return
             self._jf_seq = int(getattr(self, '_jf_seq', 0)) + 1
             generation = self._jf_seq
@@ -6082,6 +7722,9 @@ class ScrollToMediaPlugin(BasePlugin):
                 self._jf_ops = ops
             ops[base] = generation
             key = base + (generation,)
+            snap['batch'] = batch
+            snap['want'] = bool(want)
+            snap['notice'] = bool(want) if frag is not None else None
             self._jf_rbk_put(key, snap)
             self._jf_purge(filt, did, True, bool(want))
             hit = self._jf_rule_hit(filt, did, account)
@@ -6123,14 +7766,15 @@ class ScrollToMediaPlugin(BasePlugin):
                 tid, did, 1 if want else 0, 1 if hit else 0, na, nb))
         except Exception:
             self._jf_err('member')
-    def _jf_unpick(self, did, filt, account, frag):
+    def _jf_unpick(self, did, filt, account, frag, batch=None):
         try:
             real = self._jf_one_did(did, account)
             if real is None:
                 real = did
-            self._jf_member(real, filt, account, False, frag)
+            self._jf_member(real, filt, account, False, frag, batch=batch)
         except Exception:
             self._jf_err('unpick')
+            self._jf_batch_advance(batch)
     def _jf_peer_ok(self, ip):
         if ip is None:
             return False
@@ -6233,7 +7877,18 @@ class ScrollToMediaPlugin(BasePlugin):
             if expected is None:
                 raise ValueError('missing expectation')
             if tuple(actual) == tuple(expected):
-                self._jf_rbk_pop(key)
+                saved = self._jf_rbk_pop(key)
+                if isinstance(saved, dict):
+                    batch = saved.get('batch')
+                    notice = saved.get('notice')
+                    if notice is not None:
+                        filt2 = self._jf_filter_by_id(account, tid)
+                        if filt2 is not None:
+                            self._jf_enqueue_notice(did, filt2, account, bool(notice), batch)
+                        elif batch is not None:
+                            self._jf_batch_advance(batch)
+                    elif batch is not None:
+                        self._jf_batch_advance(batch)
             else:
                 self._jf_rollback(tid, did, account, '服务器未接受', key[3])
         except Exception:
@@ -6253,7 +7908,7 @@ class ScrollToMediaPlugin(BasePlugin):
             pass
         return None
 
-    def _jf_apply(self, did, filt, account, frag, tries=0):
+    def _jf_apply(self, did, filt, account, frag, tries=0, batch=None):
         try:
             tid = 0
             try:
@@ -6276,14 +7931,17 @@ class ScrollToMediaPlugin(BasePlugin):
 
                     def again():
                         nf = self._jf_filter_by_id(account, tid) or filt
-                        self._jf_apply(did, nf, account, frag, tries + 1)
+                        self._jf_apply(did, nf, account, frag, tries + 1, batch=batch)
                     self._jf_post(again, frag, 500)
                     return
                 self.log('[JF] peerfail did=%d tid=%d' % (did, tid))
+                if batch is not None:
+                    self._jf_batch_advance(batch)
                 return
-            self._jf_member(real, filt, account, True, frag)
+            self._jf_member(real, filt, account, True, frag, batch=batch)
         except Exception:
             self._jf_err('apply')
+            self._jf_batch_advance(batch)
 
     def _jf_push(self, filt, account):
         if getattr(self, '_unloaded', False):
@@ -6471,11 +8129,18 @@ class ScrollToMediaPlugin(BasePlugin):
                 pass
         return out
 
-    def _jf_archive_did(self, did, account, on=True):
+    def _jf_archive_did(self, did, account, on=True, batch=None):
         try:
+            archive = getattr(self, '_jf_arch_filt', None)
+            if batch is not None:
+                index = int(batch.get('index', 0)) - 1
+                items = batch.get('items', [])
+                archive = items[index][2] if 0 <= index < len(items) and items[index][1] == 1 else None
             real = self._jf_one_did(did, account)
             if real is None:
                 self.log('[JF] nodlg did=%d' % did)
+                self._fp_toast('归档未完成：会话不可用')
+                self._jf_batch_advance(batch)
                 return
             did = real
             from java import jint, jlong
@@ -6492,11 +8157,13 @@ class ScrollToMediaPlugin(BasePlugin):
             except Exception:
                 pass
             self.log('[JF] arch%d did=%d r=%s fid=%d' % (fid, did, str(r), got))
-            self._jf_post(lambda: self._jf_arch_recheck(did, account, fid), None, 4000)
+            self._jf_post(lambda: self._jf_arch_recheck(did, account, fid, batch, archive), None, 4000)
         except Exception:
             self._jf_err('arch')
+            self._fp_toast('归档未完成：请求失败')
+            self._jf_batch_advance(batch)
 
-    def _jf_arch_recheck(self, did, account, fid):
+    def _jf_arch_recheck(self, did, account, fid, batch=None, archive=None):
         try:
             from java import jlong
             from org.telegram.messenger import MessagesController
@@ -6509,10 +8176,19 @@ class ScrollToMediaPlugin(BasePlugin):
                 pass
             if got != fid:
                 self.log('[JF] archfail did=%d want=%d got=%d (server rejected, likely FLOOD_WAIT)' % (did, fid, got))
+                if batch is not None:
+                    self._jf_batch_advance(batch)
             else:
                 self.log('[JF] archok did=%d fid=%d' % (did, fid))
+                if batch is not None:
+                    filt = archive if archive is not None else self._jf_filter_by_id(account, 1)
+                    if filt is not None:
+                        self._jf_enqueue_notice(did, filt, account, fid == 1, batch)
+                    else:
+                        self._jf_batch_advance(batch)
         except Exception:
             self._jf_err('archchk')
+            self._jf_batch_advance(batch)
 
     def _qr_ensure_hooks(self):
         try:
@@ -6574,14 +8250,19 @@ class ScrollToMediaPlugin(BasePlugin):
                                         default=True, on_change=self._on_flag_change))
         items.append(ui_settings.Header(text='聊天与媒体'))
         items.append(ui_settings.Switch(key='scroll_to_media', text='自动跳转最后查看的媒体位置', default=False, on_change=self._on_flag_change))
+        items.append(ui_settings.Switch(key='photo_anchor_window', text='相邻媒体预加载', default=False, on_change=self._on_flag_change))
         items.append(ui_settings.Switch(key='filename_wrap', text='文件名完整显示', default=False, on_change=self._on_flag_change))
         items.append(ui_settings.Switch(key='video_size_in_group', text='视频信息胶囊', default=False, on_change=self._on_flag_change))
+        items.append(ui_settings.Switch(key='pause_video_on_exit', text='退出视频播放时暂停该视频下载', default=False, on_change=self._on_flag_change))
         quality = self._quality_item()
         if quality is not None:
             items.append(quality)
         items.append(ui_settings.Header(text='隐私与其它'))
         items.append(ui_settings.Switch(key='anti_spoiler', text='自动展开剧透内容', default=False, on_change=self._on_flag_change))
         items.append(ui_settings.Switch(key='remove_flag_secure', text='移除截屏/录屏限制', default=False, on_change=self._on_flag_change))
+        items.append(ui_settings.Switch(key='hide_assigned_channels', text='在「所有」中隐藏已分配的频道', default=False, on_change=self._on_flag_change))
+        items.append(ui_settings.Switch(key='hide_assigned_groups', text='在「所有」中隐藏已分配的群组', default=False, on_change=self._on_flag_change))
+        items.append(ui_settings.Switch(key='hide_assigned_bots', text='在「所有」中隐藏已分配的Bot', default=False, on_change=self._on_flag_change))
         return items
 
     def _fp_mode_item(self):
@@ -6645,15 +8326,20 @@ class ScrollToMediaPlugin(BasePlugin):
     def _folder_settings_page(self):
         return [
             ui_settings.Switch(key='join_folder', text='加入频道/群组时选择聊天文件夹', default=False, on_change=self._on_flag_change),
+            ui_settings.Switch(key='join_folder_multi_select', text='文件夹支持批量选择', default=False, subtext='关闭弹窗后统一保存', on_change=self._on_flag_change),
             ui_settings.Switch(key='join_folder_archive', text='文件夹列表包含「归档」', default=False, on_change=self._on_flag_change),
             ui_settings.Switch(key='join_folder_archive_default', text='加入时默认勾选「归档」', default=False, on_change=self._on_flag_change),
+            ui_settings.Switch(key='join_folder_all', text='文件夹列表包含「所有文件夹（不归类）」', default=False, subtext='选中后从归档与所有文件夹移出', on_change=self._on_flag_change),
         ]
 
     def _on_flag_change(self, value):
         self._sync_flags()
         self._qr_ensure_hooks()
+        self._vdp_ensure()
         self._vgm_ensure()
+        self._hfa_ensure()
         self._jf_ensure()
+        self._pw_ensure()
         self._fp_ensure()
         self._as_ensure()
         self._rfs_ensure()
@@ -6887,6 +8573,118 @@ class ScrollToMediaPlugin(BasePlugin):
         self._vq_open_hooked = False
         self._vq_close_hooked = False
         self._vq_play = []
+
+    def _vdp_ensure(self):
+        enabled = not getattr(self, '_unloaded', False) and bool(self.get_setting('pause_video_on_exit', False))
+        if not enabled:
+            self._vdp_uninstall()
+            return
+        if getattr(self, '_vdp_hooks', None):
+            return
+        self._vdp_enabled = False
+        self._vdp_hooks = []
+        try:
+            from java.lang import Class
+            viewer = Class.forName('org.telegram.ui.PhotoViewer')
+            for method in viewer.getDeclaredMethods():
+                name = str(method.getName())
+                if name not in ('onPhotoClosed', 'destroyPhotoViewer'):
+                    continue
+                params = [str(pt.getName()) for pt in method.getParameterTypes()]
+                if params != (['org.telegram.ui.PhotoViewer$PlaceProviderObject'] if name == 'onPhotoClosed' else []):
+                    continue
+                method.setAccessible(True)
+                handle = self.hook_method(method, _VideoPauseCloseHook(self))
+                if handle is not None:
+                    self._vdp_hooks.append(handle)
+        except Exception:
+            self._crit('video_pause_install')
+        if len(self._vdp_hooks) != 2:
+            self._vdp_uninstall()
+            self._hook_warn('video_pause_hook', '退出视频暂停下载：钩子安装失败')
+            return
+        self._vdp_enabled = True
+
+    def _vdp_uninstall(self):
+        self._vdp_enabled = False
+        handles = getattr(self, '_vdp_hooks', [])
+        self._vdp_hooks = []
+        for handle in handles:
+            try:
+                self.unhook_method(handle)
+            except Exception:
+                pass
+
+    def _vdp_capture(self, viewer):
+        if not getattr(self, '_vdp_enabled', False) or getattr(self, '_unloaded', False):
+            return None
+        try:
+            if bool(_field(viewer, 'switchingInlineMode')):
+                return None
+            mo = _field(viewer, 'currentMessageObject')
+            if mo is None:
+                return None
+            account = _field(mo, 'currentAccount')
+            if account is None or int(account) < 0:
+                return None
+            from org.telegram.messenger import FileLoader, MessageObject
+            doc = mo.getDocument()
+            if doc is None or not bool(MessageObject.isVideoDocument(doc)):
+                return None
+            loader = FileLoader.getInstance(int(account))
+            docs = []
+            seen = set()
+
+            def add(candidate):
+                if candidate is None:
+                    return
+                try:
+                    key = (int(candidate.dc_id), int(candidate.id))
+                    if key in seen:
+                        return
+                    seen.add(key)
+                    name = str(FileLoader.getAttachFileName(candidate))
+                    if name and bool(loader.isLoadingFile(name)):
+                        docs.append((candidate, name))
+                except Exception:
+                    self._crit('video_pause_document')
+
+            add(doc)
+            owner = _field(mo, 'messageOwner')
+            media = _field(owner, 'media') if owner is not None else None
+            if media is not None:
+                add(_field(media, 'document'))
+                alternatives = _field(media, 'alt_documents')
+                if alternatives is not None:
+                    for index in range(int(alternatives.size())):
+                        add(alternatives.get(index))
+            qualities = _field(mo, 'videoQualities')
+            if qualities is not None:
+                for index in range(int(qualities.size())):
+                    uris = _field(qualities.get(index), 'uris')
+                    if uris is None:
+                        continue
+                    for uri_index in range(int(uris.size())):
+                        add(_field(uris.get(uri_index), 'document'))
+            return (mo, loader, docs) if docs else None
+        except Exception:
+            self._crit('video_pause_capture')
+            return None
+
+    def _vdp_pause(self, state):
+        if state is None or not getattr(self, '_vdp_enabled', False) or getattr(self, '_unloaded', False):
+            return 0
+        mo, loader, docs = state
+        _set_field(mo, 'loadingCancelled', True)
+        cancelled = 0
+        for doc, name in docs:
+            try:
+                if bool(loader.isLoadingFile(name)):
+                    loader.cancelLoadFile(doc, True)
+                    cancelled += 1
+            except Exception:
+                self._crit('video_pause_cancel')
+        return cancelled
 
     def _vq_close_ensure(self):
         if getattr(self, '_vq_close_hooked', False):
@@ -7156,191 +8954,223 @@ class ScrollToMediaPlugin(BasePlugin):
                 self.log('[ERR] sync failed: %s' % exc)
 
 # __DEX_BEGIN__
-# eNq1vQlg3FW1P37ud/bJJJlMkjZNWzpJuqSFpFmaNqGhS9KmDUlKbdOUpmwzySSZkkyWSbqwlqWkBcQiUMoiVLEIioKKiAiKr6i8JyoCKk95ahF8PMUnuPBQ
-# fPb3OefeSb5JU57655/0M+eec+5+z7333Pv9TtoZ2+0vq6ymPT/77/Zz7//VPTeo+YN3/uGui9751QMlO4fUzrwPEw0Q0e62JSEyP603Es23tPwcwOsjWg66
-# xk/0CebTiZ4GzUOKPKb8MQQ6k+ie7URHgPuAB4DPAI8AXwaeAJ4BngOeB14Gfg38Fcg4jygMVABrgDagB9gDXA/cBTwEPAV8D/g58Ccg7XyihcAZQCWwDFgO
-# rADqgAagEWgGNgKtwLnAeUAE6AY+BrwI5F1AdD7wCeA/gTMuJBoEHgPeA1ZeRHQN8G0gLYK+AW4BfgyEo0Rx4IvAe8CaDqIPA98AXgf8nUSLgBagF9gPPA38
-# DpgeQ32BDUAHcDlwELgPeBJ4EfgV4OsiOg0oA+qATmAUuAt4GPgm8O/AH4H0bowhsBa4CBgF7gO+DvwEeBvw9qDeQA2wAegEdgIfBu4BHgaeBX4GWHHUEygB
-# 6oFNwLnABUAcGAb2AtcDHwZuBg4BdwFHgPuBzwFfBL4MPA0cA54FngOeB14D/gzk7oAdAMuBtcDZQBvQAfQDlwH7gVuBI8BDwOPAM8DzwH8ArwO/Bn4POC8m
-# mgmUAmcC9UAUuBY4CnwN+DHwe8DVi3ECtgAJ4DLgBuBu4BHg+8A7QF4fURFQBawHNgLtwEVAArgMuB34LPAN4HvAj4HXgbeAE4AnQZQDLAIqgXqgFWgHYkA/
-# cDVwC3An8Eng88Ax4KfA74ATQG4/0elALVAPbAIiwCCwDzgA3A58CngK+DbwPeBl4BfAG8DfgHRM+IXAKqAZOA/oA64FbgPuB54CXgR+CbwHeAeJ8oEqYA2w
-# ATgfGAKuBG4C7gU+C3wd+CHwG+A9wI01IwOYAywClgIrgXOA84AdwJXAAeA24AjwaeAx4OvAt4CXgd8CfwL+BjiSsFNgHrAYqAM2AFGgF7gMuAP4DPA14AXg
-# 58B/Ae8C1jBRJjATmA+UALXAGqAF2AJ0AXuAG4DbgCPAg8BXgOeAnwNvAX8DskeICoAzgGVAA/AhoB3oBUaAK4GbgNuALwBfBX4AHAf+B3DsxNgAM4C5QCmw
-# FFgJrAc2AO1ADzAEXALcCNwG3A0cBT4HHAOeA34E/BT4JfBb4A/A/wI5u9BvQBmwHKgDtgDtQD9wBfBR4D7g88A3gO8DrwBvAG8BfwECu7GuAJXACmAT0Akk
-# gQPALcD9wGPA14BngReAV4A3gHcB5x7MMaAIqAKagXOBTmAYuBa4CbgdOAp8GXga+AHwG+DPgOMSjCWQC8wHFgPVQAPQDLQDg8A1wEeBw8D9wKeBLwHPAN8H
-# fgb8Bsi+FLYAdAPXA48ALwOBy7BeAT3A3cBXgJ8C7wFzLsf4AEngbuAZ4HUg7wqMH3A+cAD4GvAWMPNK1BGIAyPAAeBO4OPAZ4AvAc8BPwJ+CrwF/Bnw7EU7
-# gdnAAqAMqAWagG3ADmA3sA+4HrgDuBd4DPg68DzwS+BdIP0qohBQAJwOLAPWABuBdqAXGAb2AXcBDwNPAP8G/BD4BfA74M9AztVYH4AwsAAoBZYCK4AWYAsQ
-# AXqAIWA3cAVwHfAR4HbgAeAJ4Hngx8DPgTeBPwPWNeh/IBuYBSwAqoAGYDPQDrwHzIaLUgDMBc4ASoBSYDFQBpQDFUAlsASoApYCy4BqoAY4k7QfVAucBawA
-# VgKrgNVAHVDPfhKwFmgA1gHrgUbgbKAJaAZagA3Gv9oIfAjYzL4XsAVoA7YC5wLbgHYAbhLB5SG4KgT3hOCSEFwRgvtBcDEIrgTBTSBs/4TtnbBtE7ZTwrZG
-# 2LIIWw5huyAs9eLbDWq3jbDsEYadrgfgDtJNwEeAg8DNpPsu9TPH0MOoUNiEj7TrvlWGLzRhjlNkwhyH+94yceaR9h1T4RkmvMikf6Bdy4uNfKEJP2LkC418
-# PnC6KWuBGdfH23VcHt+nTfxKE3+BCXOc00342XadX6Wp5yITfskW5xWb/A2TZ5WtblUm7UJjN4+Y+Gw3bxl5jZGfbmzoXROHw87tOs86W55rTZ7zjC2l5BwO
-# bNdjtt7IrzLhnO3j4Vm28Fxb+AxbeIktzGVdbcK1kF9jwmsQvtaEuU/2mXAz5NeZ8LkIj5pwjy1Pbm8qPAD5fhPejfABE967Xdteo2nLDSZ8EPIbTfiwLbzE
-# FuY6p8IDpg+bbHa1wYQdGLlZMD4nrHG6oXlCK2mGofmGzgSdRtMpDXQ6Ru0J0vSrhj5p6L8Zmq803WDoeYb2G3qPoZ809NOG/kjoMvKacnyGphsatHiOKPq5
-# zJUVNFvxPGmkj8t8UVKvGajv86Tl+Urz9xj6I6Xn1b+bdJx/PmbGR0nTWwx9QGgtfdHQRw39kqGPmXjfErqO/lVoIz1n5N819AeGvmD0vxBaSceF1tB/G/o7
-# Q98y9G1Df2/oHwz9o6F/MvQdQ//H0HcN/bOhfzH0PUP/auj/Gvo3Q08YygsTU2WoZajDUKehLkPdhnoM9RrqM9RvaJrS/ZCpdD8EDc0yNGRotqE5huYaOs3Q
-# 6Saf04S20Cahq2mz0W8z+nZDtyvd3xcrPW6Dhg4ZmjR02NARQ3causvQ3YbuMfQSQy819DJDLzf0CkOvNHSvoVcZerWh1xh6raH7DL3O0FFD9xt6wNDrDb3B
-# 0BsN/bChNxn6EUMPGnqzoR819BZDbzX0NkMPGXq7oYcNvcP0612mv+8WWk8fE6roPqO/39BPCS2kzwi16FET70tKz5sXDP+Sif9jQ18R2kC/Mvo3ha6gkKXT
-# hQ0tMLTQ4v22mb4uPk0lBSzeB+fTaaTpJUKL6VLZGzUtMbTUUAeoV2guXaR43SsR3on6vwHeBcq8Czk9A+o2vBv8/aAew3vGeB3Pa+ReI/cauc/IfYb3G95v
-# +DTDpxk+YPiAySfd8OljvI6XYeQZRp5h5JlGnmnkmUYeNPKgkWcZPsvwIcOHTPxsw2cbfY7hc4w+1/C5Rj8NXo5XqIcuUEyDQqfD8/DKfqHjTTfpp2NEfyH6
-# eXRc8Tqv88uD56Spl/5L1nctn2HkzP+QtL15DPUKnU+3GXrI0NsNPWzoHYbeaehdht5t6McMvcfQew39lFnfv2b4bwp10mtC8yld7HYWZZh5sMXQNkO3Gnqu
-# 0GXUZfheoafTnWY+/Ifhf2b4V028Xxr+NcO/LnQJ/VpoBb0jtJzeNfSvQs+gvxlqWTpdttA5NEfmke63AuT7v4p9z0LKsthv1fK5sNhWxb5EJb0p86qSvi10
-# Gf1GfNI0mqGYBmiB0Jm0UOhsWiT0TDrdyEuMvFbodDpLqJ/WCV1KEcXzNZ1Os/iMsljKL8EMvVAxzRB5KWbggGKaKfxirBe3yhlGxy83lM8yeYqpTl9p2lPJ
-# M0746ZRh8VlHz/cq/P5I/FjdrirEiIp8OmVaTPOkvKUmn6WwwKeE6nyWGfky2PscxWcmvb5UG74GM0jTZTRXqEWLhbqoSqifmoSeTm8LLaffCy2lPwpdSP8j
-# dBH9WbHPrPuvFpKVQqfJOlZr0p2FGfyQ4jOartcK9JCmy+QOewVqdh9p/Q+FZkn9Vph2r8Bq2iPUQS6Lz3gF9FnF5zyd32qTrg7xNyqmQfqc4vOfzr/e5Fdv
-# 8qs3+axBvGVK02bFPv4y+rH4+mH6tVDdT2uxwvxEsa+v82sw5TH/I6E63wZTz3WmXutMvHUmH+wetEOozo/lP1e87usfPs/shw89zGdLOOF37dNyp01/0OiH
-# oX/I6F2yZurzHf+w/kbo/9Xo3VPo74b+x0bvmUL/EPSvG713Cv2T0P+P0fum0D8Hve86zfun0L8C/XSjT5tC/yb084w+MIX+r9BXGn36FPoADi6rjT5jCv0s
-# 6DcbfeYU+jOgjxl9cAp9LfS7jD5rCn0z9PuMPjSF/jzobzH67Cn0vdB/3OhzptBfBv3DRp871fhD/5TRTzPyZfbxh/47Rj99qvGH/rjR55k+qLTpX4J+5qjm
-# Z0yhfxP6SqPPN/cOdv1fod86mrIvJ+aAovYt+k6kdQ3SuN5QieBh2G7AnQhfQzHyu0LuatdFVO25gApGznJtp5CrweNxzfGUUCI4Aiv2Y6XZSFG6kOYGm5Fn
-# QCXK7sRKFMDs3ENR6wANhR+iTfDRWF7gDqg5aj7SdqNsv6pWHsTbipOnn4pdOnQlRR0XUCKcwIqD3MI3UQQ0ag0T51DnDjjnljXToDPgZN7BNHgll+zBXmwV
-# bWlCvH7yuAMu1q91Z7nnyDlY4bcPq64l/ZLcouconxkGgleIxbrxy7o9W7T9blcO2m45abvDRdtwGNqGBSwV14OYLuAaxGW/M0qXUWvEQa1RJ7V2uCjfGVeb
-# YooGgzsRL+Da1GVJmPt2blszVbSij1G/oDtDxmO21E9/ch32b9Fr0ECwU8pL1fvDRj4YXAM+Yyz+LaeIf3gs/toJ8e85Rfz7xuI3SPyU/MEx+foJ+Tx8inwe
-# PUU+T5win6cn5eNEfLbPb27Rc6TD2kLVVphaK+6CfczD/ObeK6KAYzC4ETH9jmpHFjTzZeYNhndjdgTEJnkt03Ezxu7nuMzCsbK/N6lsv5TtoBe36HvJDi/K
-# 9m6g1sMo2zfXlH2AAr7wzfVUrVbTHF89DQU/i1XZr0KhLxeEHGqJWjsU/BxL3FWdsynqniczoRF2yql3wg6KLY+72p1G3AI34tW4cSpxqHnFlip/2elUxb+o
-# dmUjf7TLt+CU7Tow1q6wtIrXfofc6TJvYXaWyFqg2/raKcbrv8bGpXbCuPzuFPH/OBZ/xYT4fzlF/BNj8VdOsAdXW0p+1oR80tqmzifYNrVdTWub2q5mnSKf
-# glPks+AU+ZScIp+KsfirJ8SvPkX8s04Rv/4U8dePxa+bEH/DKeJvHotfPyH+tini8130BW3aV+igc+ARYjXG6ScRjk5IGztFWTvGylpu+lBJngNt2r8pVHmY
-# KwPhJZDz3U8qv5E27T8lgmeIFWfJvbjO85K21LoMPz94/dhawPnubdN3moPhs+HXB1Bfh5xfy1DSUsQeRQ6J4ADiYrcJ78f+kW+5SYf4sxzaA4gTsAbCl2B2
-# LBA/T+e9v03f33IbLeQ5DfU+HXG2h7Oxl/4SZZajtAD4aeD/w8YHwL9i4zMpX/1M+GzsW9sLQuBnqnE+Dfz3bPoc8N+x8X7wR23xg+D/06bPAv9lG+8B/7iN
-# 94H/io3PAH++Lb908K+m9I7tRbnoFb4RDTjy6Rxl2gG5V9aVVP8cadPPJVqLshH/Bokzx5FHm8r4ptaBuK1l4Mqn08tKndgGmgh/gtcqxJqBvqzAiCWC1RLT
-# bdb2TyNPPkO1rtJ5si3MgeeTCFZJuENtohrlxMnnIWrdchdVux6g1tXTkPPNWJex0tZVFtwLCdZBeAkfQuuq1e3gs8B/RGLUqI+A94+nCFUUXAdJcExSUXAF
-# +AzwB3UMR4lSjhqVhDTdlu/F4HPH+Bp4BsWR1tWZthjt1FrvlZKzZTdCjI3bXTNhybORNjQWc7s6DXzaWB3PU7PA59h47HKrPWM13KbywfvGarhNzaHzrBmS
-# Zwhe1S30IYvz4/BtEkZeJoRcym6XkI9yrb0rE2WHwGXIeDhlfHlX+YTMy68olxmXb7Xp52hbVs2QsS2+KETnIdy6aia1lus2Yxap1rrZVFHA7WwtD41Ja5SP
-# mG+tO424dspqLdetVTIirE2jLXWzpJaszZmkzYE2PKbVPaG16Kly3RPMc4swWlaNChLH21SXL+1FqkofbVozh7i9DmeGOQ+1Szs75dkH2/RP2vQzObbh1nK2
-# u6OSb2UwXay5UM1Arw6El8n6cS+seczGLaW2VUy08SyHZda34236fMW+Iu/IKxDiO6XtwTzp89Ra959j62qlrHOp9fG3Y/IrJqy3vx+TLzVy/cTxXVNeCCXA
-# 3oKzgdPAnRecYeawbi8/UA1JvBpYZyY871vhtTzObbaqLZYMhb+MVdLvyHSkyvRu1eeMbwcHg3ukH3PU9C//oLoUy/ly5BwKZiK/TLEbRuZWfXaJwmsfDCZl
-# LWZvhWlIzgZBK2DNsfT5wULJmVbIyrT0mYrbP82sOYpyTX2rLZ6vF8uaH8pKhG9FjTDHg4OSa/HbISuLr7ZwpuH0aeK7cV1O26r7JVHWy6VK2rskbUj2HBpL
-# 4zP1x/6/VZ8No3QYZT6JHYBPLGuxDvlhD+vQ90/wLlP2NQorvadpLN6qn18Xko7DT54XTuAOT+DumMDdPoE7aOMGg/fLWhinWyFdDemnJM42m13F6RCF3uqm
-# 26ibrkfbdqAmO7BW7KBW4BxgC9AGbAQ2iU2kbG3d1om25pN+cFDTVu4D9gtasc9eSK177wTdTgV67WsLqQYMkcoucIZcS+qd5Gktzm3AkbLa2UD57u+o1JmM
-# 92MPU5wnd8LHrXYvpRorjbqxMk+TZ/Q3Udx1PhWXROli8WfDLt4FtH2wvXXTR1CTuE1XCt0uucPg1DVOP/T11Lr/LlmD9lLAGXciR+fLDocqfiRD7Je9rc0y
-# 3g55j0D7KhEJuySsKLpVPy9tXXMn2t2G9jZStXMdFazKxuhXBdHuVR0oPYR9pIbYD3hWDQbjMj75jhflzFpGejcKypgtph1WKWq3GHkVUYPltCrCyGV2aKAF
-# +1o2ersBNBwqgY3zfZVuNa9BZ6k0zLQTJ05cyadGXlc5RYaM3UoZuxaxXbbb4a36nQs9VqthAd10M12EfpPVu7p1F/ZOTxXqsVTqNoDxqMYJnntcz8kBNbHP
-# L7I+QhXhWTi/634fUgHPHI/udw+lqYjjJpoGF67c43BVe9ygylHtcUq5GXJ3tEzqWD9Wx2tQR34eqPs1oDpoP8quoVtQizPgp70iMzwsvbaEQiGe5WGtc/xK
-# dGWiqya75lWbZtmY5kZoglZqNOLoES27jMZlzRi9L9tG7zUqmttEUde9FHK3uJxuvkMoc3LMCGJ+jsZjVqiiTn3HUKZYvwP6h236M+16R9zRD1nNJFkCJ9Uj
-# lO98T4Xm8Y1Fi8PlBixeqVa5ONerideqMOxnP+nxG0IrlqTGD/2wA6PzMeRTLbIkdqFEuAdrJK/l50HXLPtmCHzUsVrCOCVTpbUB+Syz5dOAuDtklK1JVnAW
-# tLnWI3WDwUZZqT8fzrV+sTrFPRKuZeuaH7X6UzZi1vUroY86rqaoMyGaYcVr6LhtP6KMTdPcsOwMEispts33mi7FtnOT5ccn38g8sFW/e6TtexksG+1S3epm
-# cGXUesddVONDTRZFrfOxtnjRnnpp30exO9RYPN+ivisxth+TGxiSOwMp32mo21CvZ+s8d7P48VyjhahRmjwz5PrwDb225cdQH75zT5WcgXy3oOaDwa347MBq
-# W4N6DwbXgctAb5eLpWONDBa7uF4HkX/UqkBdIQtpGdc12+HFOpAL37wVZUed+6S+qI2Ld1C+ReJazXUNhjdBH7IGyy4gnxXFPjA5d+Fzij1R54i0xKkCzhon
-# 30oRIVZwL6/NzqhrJ3zqzNTNndyn5Tq5V64TnmPu05rgtaB+Z7UTXoPzTKyKPvHZbhWZ3FrMLbZCOVHX2VTjQtm5ui63oc7VrrC0aBtSwV94p9hS87nm29xR
-# 9z7i1KrItNPBNWHKNWlzcDu3wZJWwl9Bntk6z1ugr3F6abCMR5s/uQ/OhS0MU4GjqmKQGuDI1rhQq1iqDsJdEHXD3wl/iVcg57kUde+SvmlTAfccN59OLje3
-# MGeb+nL9Quu4bryDcd085vamzRN176VqpIp6rsHcxBrvuRZ0EYU87PVMFf8ayvXQSqP1stYLKlpv1H0tTZ1O98HLlqWKb9H2lbIr7acUylx53Er5X69v1e9T
-# tRbeBUvcLPNF5kBlFLxe7cOYqdXW6bDMi2icLwLfS9nweVM7DtdEmRtdjiP5ZEYJvaKmjpMh87dC5sty2Ve5Tm9v1e+HcX14ZnTAN6km3hcbQBfJflvtnI99
-# NlQuu2w4FG6ArYRX1UOfT3Oc9VjH+DYNNqiqgllyk+aUUxfP9gYKZfNpIeR4GY5N8ZsZ5t2ngNSjHHsx18NFJ1APfkclSpfgbIk6KJfCiVRF1aUIn4A/vNuc
-# N/9MrW+jTupPVBAK1S+peBuzrcGBk4aDtb+mkMwV3h/mkL7N5vWyhk5D3pfS1LogdLun1FXTNyhU1uBSFN6CFrueoFBug1u5wl3g3F+k0PwGj3KHd4HzPARL
-# G6TWd++SnEadvJNvkDWXrSrft0YVLdI7zWGntq7dTKGHtfny/UtUUVoTzQpUUUsgzTLUZajseg+mcbwHVH7aG6l8A/npK1RRqc73FWcgwPle5mSfoIr4Nv4J
-# j7bXAx6WjT0bsNAm1xxXPaE1mGOgGIk58ArizgPobXhXOOtGncsx+jjZndD+29sUyKzOzIF++Rg/JxNtz/TLHWumnASdFM9EHkBNZoAKM7UvnCnntJWiYwvF
-# 3pI5FP4M/YnyM+dZHHqHcjIv+tt3RZtptG9hNoXkvTkl75S2wba+JM+AFH1HnqV46HV5Fs52dMDiF1r42TvvB3y2KjpXv4On7Rq1oitA94FGQa/C5wHQy6X2
-# 2hZ2UetB9qeT8KdDoSo+Q/fBo4b1hh3wBR3dE/bhHAfXuLLsPNlxqn1Yu2gQ1s49ftCBvcQZFWu41RFwpnzWQtcKrF8HcNK/B2f5qHs7LKkStnMhbGgx6AWg
-# WAE8W0EXgA6DYgXw7AGdA3oFSt8hTyuKCuEXebdTi9dShfD9B8L8Vuxg2d00XwV8c1c106rbAj4uf5kPu53vChJZld5Da9C35WNn7xuU3tMdtBx9tkyl1gSv
-# 9B3vWgupVOm+WaS4b5YUzFfoGSwl1a4CxTO3mmYrnvPV1gzFe9Am8XiyIeuCLFOFxOo3eifPMQupuyil47fldG++g95cBf3vsZIMIIf/BoXnY/0adA3or0Bj
-# oK+CJkF/BjoE+hOxzo3iQ70kae238leL/FnJi+NZwj8teRoetX4cu1sS4/ex1B4sz4SucfONgvakHBg7jJ/nbprb2kwVo/o52nUWp74DqatgLbchTjfG92ZK
-# 7Y/VjhtExnGXepm/BvyQjMzVa/ROvxQ7fbhhHtL5scLOQ2ldssfXOPtQox5YURxpOqFn+7kMNAJ6Hej5oJeD8g5ZC7oFdC3ohyb4c9eyh0GdlDr9s2yvxaOC
-# OvOcxxhErdqUp+YLfxR5WItpjm8tDZU9Sj5XFCH2Ww9gV476rpNct3kDvjk+Pa4+8vuq4X+FCtT0QvhSO918bxD1XZ4q0zwfKXYOBa8Cn7oHmoM9k99R8fHb
-# rvIuAJ//HrPoi5b4m3wPcOG5+l3p1o13YSU6KHcBfHPMHm61NS11e+EI5Syrz0xxrs+vTT3v4xsC5eJ7xa8TPwVcBWmGvBeg98Qd5+r3mztgQdVUR+KhrIhS
-# 5SRfUdsX/AxrF8rFnmnBZ7IWgS6kQvj+A+Eb2Uacu1J+nuIxyJYd+Wu0SUVd+7Cne6fc013Qao9I180j7/XzPF1j9m6iXefqd8xb18DXZU+vIEq6N1aR9upx
-# FuYbAbfx7h2PVJiV1+IarLJqpPQtaBP7L06z1nLeVyHvSxy8vn5z7CQW51t7+paNLwT/7RSvQlZRURNOVFgbnLwblTsDKo7TZFQVkNa8TOPyiyAvlLNWKLeo
-# jc9Zbivfs1RxjEE3x+ilfPVVyZ17Ja5GkQJnRfdPFT9liIgMJySFtdJ9I+bhPRQqLjqAnNw+q8Xjc+W7j2ItbKKIL6CivtMpdGbRZ7BeBm6U/bXFk+YCvBwj
-# nhaAFY9SqKnoSdQz/SE5M6ZTIKMlI2DlZzwmtcDpObMlM+CahR0N1Juf+XWRY68KtgQDfivop3z/bxTn+GAg4IsGDpGVhXMDfK9CbxC74ByspoPhGPYdfnp+
-# L83CzIROZUFXwLYI3bRxnY91IeiKjG7GmI57omg+6uqOSY9FpE8vscm7bfJLbfIOm3x36mystG6VTTeINKNU9FhTqi+8LV63ZfqBw65ZXvSD151l+oBlQW77
-# x2X0rpCR0fmGbflGRZ7v/p1tFPn98K+NjXS++xM23XKdz2O8093I5Vmm3LHyDQ3mewPS91e52ftE37mz0Xfz+LyHvovY+g75pSzO+/KkNC6kcZ6UJl89abPE
-# G/g5jo3fAP4JG38emX5CuAi6f7G17ZiEeffO935Dwl7xDp+WsA+rbdQPK0//uPTBTyjgj/tXwa6eEb0ffH76D226s6DDuID/uPBrKOpHfdL3yI2KjrMWMtQ5
-# PWFLV2tkP6VxWRVx2UUlPAfOkDH7iZPlXVp+PvrMm44+Wy6669MD3rh3AOOygULtRZ+F75qBkchIt1oc6Zhb6Vkt7vQgaFp+RrGkeENSYM/ynkdWehYV/Yxn
-# a4bVojJc+apM4uRlcK/1YJQ26FHy8SgVie4qsaxOrXtM62Z5q8QasrMsavG4swBYwmpb/CHELzKWWGqzxG7brHBY4/Lr+CleasTcReeiHI8Xa1OdpN3pDbjj
-# bngGbtThU03SlhavB/WoZOri+khdvJ6sFocnCKTle/sk7XUeTnsZpayB2zfLs4Trjfz/y7b2XY784fm4zwOFx+PmMzE8Hner2c83mv29GRR7tns9KHwsxIm6
-# 4SkhLfsm1YgTdcNfcFcbf2GJ+BrV7jLjl5xh/IZiUHhQ7rnGnwhj1cKJCZbOdYx6bjR1/KSsqINjs4WfBLtPmi1mRUA7tqMvn7PNjGLw37XxW1FGsZSR2lVa
-# COXQI9IXys27zIXwAovhIwapKAt1cW+FzSjYmHLlO/5V8uJ7Celzh8rKd/y77QbwAqTFbC/AGKt6yTMoN4fDcu+o5Z02+R7S52T2A45jD3xFzhg/sO15H0XK
-# W5DqFZk3+i55qZG9qMZl9VJCSBWFUIZVqfhM0E9hB+su1qWLplyNy+NS26h1BF4DdrOY3D9aLhWahk93aEGL0+UJLUPYE1on4VaEnfnWf+s85HbySqRfCj/k
-# Krlrq7ZgSdbFoHvkxrjaGjG+/KDUORHs06fxUIFzSR18hVkNTrLyXV+Ut82c5unACPynatdCxL6DZa6CrdnYzypHA3IT2kme+mrHbAl3UHFejSOHCrae5cmi
-# fM9TOB+4FD9pEM8LeW2VvBxIIzcn3+RaFEUxrs6PUovTUvnqC7Ii81OhqDoEHxp2ZuXCzhbCc2E7K5J3CO6FN1LN79hb6dBNM7qw3PHfK+889I75TA+rgIyp
-# jzzbiKrkHWuPla/+pPKtz8AveZjynQ9Svut7Ms5c07irBKvCv8gYx4Qvp6jIjtlkFUZ2rxqXrTCyIzbZSiN7yyY728hm2WRnog6fp1Qd8t3/qXgN17p10H1h
-# TBdyF3XDejyNcqbqpxEvxxmBL5Xv0WsX31Pl+85WRe1YY9KwRqb55Q7hdn/AE/fspGJH3LsTMxt18D0tbbqdWFNmZM/aZJVG9rAal9UZmd8alzUZ2W9t8dan
-# ZLb8aozs+0YW2lW0qwWnA17RPfDEKpm6Qguj/jpq8Xt8oZqof70ONUb9NTq0Leovk1DUh7z835C8HsT+GdqB1P6451wyawP6oUUV7dB3JLd7uQa7pP27UjEc
-# Uc+9qM8fpLdaPLqnbvEHfHHfXshPTCG/BnKyJskdcce1VOyJe/dS3HsNcC083HLSd1PvIVwifmrRNk7lc+f7X5L19D4fauAztu7PgD3PwE7P9nyfPDu4l89j
-# SMulRdOOyFjmp+VanPaLfj5DcrpMpJt1ynRcy/y0nElpPEjjff80nmmSJplK4/EiTRrsi9Mkx9LkOz491pv5nvVj/Z30cq/Mk/6eJzGcEmPepBhzJcZciYET
-# iqNoK9rq/ziPsPRutodjzZdY88fy4RUy6kEsj0vHcvGuskBiLcD6gTO0Yo9vPmheKm/F643sL/AYCy0f2pNh1o8Cs4fNQJq5SFNg8pgNuoDkNDXdlG3PBX66
-# H7kEjZ8eNKuQvgvuM/dVfzBvTPF39xah/x5U/PzeT08qlqfTd4UPyndugjgn/kHx+6vTzHc+ZiC3qxVdbdHDFj3hoO846GcOettBNzvpUWdqz/rQNv396Hz6
-# N9uedQb474/xqTU/pLDqO6LOQ1g1qiraqMGBld/9E+KV3zHhufBaWfkhcxd0Z3v9VDHqIQ6lYQ9YBg9mATV43ei3IRolvzy/ZK2XlowWY243uN3yrFl8Xr69
-# Cl/N+XpqPDgveS5P8SgnS/aQzVToSkNvhrDScW9uNja2RN+1f4qfL/Ieme/4vArNL+riPdKtABc/oytz611pI8YkgFxyJo2JfrcmYd7BVHST0t8181AP+k5/
-# //QR7OUPU4fVjv2SZ+4B7NPPK2M9VtzCXm99x8bjPGM9ZeNvTHkzVr6jSJ52Voi8JeX5Qa6sUE7RWvZncAL2tLhdHralChfH22eLV62KRpoo5BrX9o35j/nW
-# X1RRvd13ckguBeJNXIWWPD7+HFV9SBUNNVFqb+Vvv/D+WmjloJcWnLR/DsrfARiUp+6D8ncBBuUvAuxwtst7uPydfyXvIp2GPr3G9OF1Qv3y/WkHbPpGoUGx
-# SUvuF29W/GXL6xR/hfJGxV+M1O+cEV21TX+XO/V+xyoKOOc44e06L6Wh8OepVe5nMQOTQ+EvgmMt/F/aZZ6dbJRnpPppEd8mmSeKFKprIafFN3Yu5swtRaFK
-# eYkT015m0iZ12s1I60il1SnX/n0pOyakLGRfr0H7aeMpXXNcOqULXhGnlL19oMXlNO8Q8Xsgt27T78oUYnUaCEbkDcy75N5KvwvPMdmG796mv7deHdhPNels
-# t/zk6iKUHghw/70id63ov91cq3RZAbQPWmjzTrlmzzsmtsnEt4pyENup21/n0PeGLzj45k3H5WfPJq6TffV8pVuc49C3Wj9w8L2UjstPm1N3Yy85+FZVjxy/
-# L26eOTpNX7rM20puprB7j9F7jd5n9H6jT5vnlRtbuat8Zew9K14fH96m/4ZGFL3D939l8oZYs7x1VbwwRA2INYffZAh+WEaxGlxU7ZI3+O4kZaXqf7nUP9vy
-# UmVBBmLso1CoweGw7E9JlSPDfE+Jx7FS3vNiPLFNfy+B3xKKKvaqn5LZzM8DguA+KSUPBR/kvsc5i5+tfFpuafiuTlHxH/jZt27PvyAv/k5yjZ/He5+K0h3S
-# riPyvuZaCmWFrJCjmvgd+C+YfL9iz99Z7axK5Y/5tAbhh8XHj7r79DNYRwAr869PDAUfkefNc5zwXD0tcvvbjVV8jdepKkd/coJla5yYZ2W3U7cz6rxKbnrd
-# 5t681V38bBSenr1uH3yt1k1Rq3X/Z60Op2rln+NHrfyvSq34poVrpemDoH55msC18ksLdK24hlwL/YYs1iOXtum1jtTsvlxmd6ihAQdl+9Psylg68R0w5Ja9
-# VmvdUddeqnZ960TUdQ3ov4BeC/q1E+bNLZwMClXRAu19xBzm2zSOiauJiYsdd60qKtZxdzp0CQ2O1HP1y6QmY9/S8TaoooU67qhDPzdc5+DnhjquBz0bOrfB
-# S945Xi2B7+gdDG+jfXKq4/bshS9Ayv4Mfa03FGtw0cS1DmnaJA1mD1oZms+9M7EXQiNTpdLnx2rpk9DSBtKpUs921mIWLDqRIe/NXSXP30cdqXn37jb9d2r0
-# vDv8D827rTLvdMo7/umUt/8TKfmdwUXm/Ru3tMPXrv8OD7/NUg0Zv9URChZbIXg8KMXSLbPkXfp7sGdErTvGJInwEZHcfpJk4STJDkcr9vpzaIdrC+1wb6Yd
-# njba4f0Q1XhdFIInzs9Nc6QFaI+DW+CQeatboFfvzRgHXq3G33MtMH9jRj9bccvJyF73hZPqvsOxcapyIBsrh7gcMuWkno2c3q7fFwxRjTNT3qyMOj8MT8KL
-# nDr43VhnHHyGSENZNc5q7GvaY+bVRHZFx2fHzjMtsKF8el18J6f4Tnnwm6bTQLiU6lJ+k+Qob9xkFTrZ4x6Bfhj5LXAWOsvl2+cD4UuF36H4TU+XvM1JdJap
-# q+xBTXqVfP+3W6PwAfU3nSrkWWU59rN12jc6nXf6cvGUMkXKK2IY/Nzw2drWsCeWE3tQ5bJiYd1E7rw+Fjij6qoJzwTLrVCoyUnWeF03tut3aaWuG/Vu84/V
-# le/KWnRdyybWteXvqOtyJ6zPuQaHqKhq+T9rrb/Lwk8eO9v1350KTXrzdrN5+/ZD8gbuYJD/hlUIJ8gD8HbbxOflv3IVtQ7Cbr7KTzAtfi/7MQltg+wBhPic
-# wO/NRq1DkNwnXhC/s50BfyHqOCTvrvPcqKrLkLfSi8TnKBRLdOgzzW8TwY8jvIPa5Z3aaZgqPdZN8s5mXJ0PeSnoYtD9treJM8x3ddkPWEX6mamlFoWo8biX
-# xyqjRGVnNu04qnIyS84qKVV5mfSKly/GPulzmS8CP8An1Bv56yQ3ieajHLxVgvs8+LjBw8FR+XzPjY+rJPi/bv58jgXf52BTyQv0E+Z+prndTSW373hNZeXS
-# 77mAP/o4+rsc/IsEf8QPNV9xcfBl+fwIF3ab5H2zfN7BgnsleJd8/pEF70jwLxz8qwT3cn2vlvpex8H9EjzE2R/mjJvoeQ6/IIU8xh+P6g/+/K5CN2fsoSeY
-# sy5ZfsXohB96h+Wj5x2vpR9KqOniZtWQNXq4pET0JfF4e/t+2mtBd3FJ6WOje/gXnb2bjliUcfRLdBdILT65sE9Z8sHBL1g0u6Sklr6Jzjq75BJ6lHeo2fSn
-# NFbu57+YckZ7C/1vmoxhOx3nRPe300zK2I0f6+e069HdoyW1JfoHJo1h8SPOSyt7m6w0FcIAnHVcBbOup89zliXfiqtQZumnmlRWJn2WI7aXnN+kZmQee4b+
-# jSM0bR+trUWG+Hf0qMrNPBE/erTkhZLaiibVlDVaS9/gNE21Lec334nifsrc+bW1TRsefbX2heba46O7m15sRrOfGa09cdYztWc1XX/p7uO1x1949K0X+86i
-# T0gVLj2kZmbRUzz4alpWSVPtjh10J49ViQqGmrZfqs4K3n9C1YaamppKmppHT5Q3tdeW7h6l73EcFc4qebt59/27m1CKNUvNxpBzTlbwk01qKLOk5GjtcTUt
-# 86gqzhxVwWC8qT1+ouN++pKT8z+6+6VauoODl74wivRv0QPMnH/s1Vo6CkMaHUXnHCupPTZ6FGNyDH2kFmbu+OUvnzl27NhxFc48dvS4mhV85tVnMOJx/jl6
-# fPTo0aPQzchEyuOYVceOIaBOyzxRojZlPhOXHMEeo3the4h8/BhyRvQSlZN9SUvJsab2IWtPD0YqN+N48y/pOGKdKOFMEVVlB1VusFSYo6Pq9ODbi5tKjh17
-# saSk9GI0tPkZNBCVefWbKiu4+O3F/MkYVdOyX6LnMcNGv3nadhSh8jPjJ2rfKSl5oZaexmHyAVT/GDdf5QSRxesrV65cQX/mr2ZkHL0kDgUqrGZn0k8tsQ/6
-# Lat6mi5B89C1+HeMruN++9ZRtqJbkCMaRE86YMEvorklTfvjR3c/eP/kYFxNz/zSMZ0DgsefOf7icXrXIambDbbTE5bb/GWCQ48eOnRIzHp7y3F6nitz6NHm
-# 4/QRTMDlJU1NK9thy6FXr/4wHXHw9Fh+f/tZh86Lx/fE24/S/omiQyWQveHkucY/pS0ltbXt7e2vl+z4dm1Jk8hq+eu3csY+09Altr8VmPqOviV/W7FI+Coa
-# /16JMjqH/O27JsnDkjSVIqukWrk30bJmocXIwWFok9FVydtt+p0TZfJT5u8QKPP3BBSN/x3D4rE8U1SZ8ir193ZNuNLcH+g4jRJeafJoNH8Ho9H2a9naze/X
-# qGJyFC9sIxxRHYtWLCcXPpgtJW9tR288ER9eQe5aTS3o3au3rGk8ZzMFVyf6E3v6+keS9b2RZLK87CRJ+UmSipMklSdJlpwkqTpJsvQkyTLKnCipnCxYMllQ
-# NVmwdLLgpEyrJwtqKKe+DD+TaqOl5ROlFTSrvicy3BJLJiPdsfpYb29p51Bk1zk7Y0O9kT1JUg3kaljdvHktWQ0NQDMpjFYjgo0Ink0KttUMrhnS5rOBZnI0
-# 48PZzJ9Lmjv6+xbHdg/HhiKLB3pHuuOJ5OJkx1B/b+9wf1+sMx5Z3MKfm0VU3z8Um1u+/J9JVbGc6v/xVJON5YPIpPyDyOQDaU7lB5HJkg8ik6oPIpOlH0Qm
-# y5ZT3f/XTCo/gDyWfAB5VH0AeSz9APL4IPq0+gPIo2Y5rfvH85hqpfynM5q8uC6n9f94Rhsiw/GdsbZ4Z6y/MdHVv76//2JeFRs+kJz+qaZNymfzcKTjg8po
-# OLacKv7hjJZTYXNnpHdn/OLFkUSiH9nE+xOL1yY6evuT8US3dD7cpveL0xIb7unvXE6nTRGpMZGIDZlMCqbQt8T6oiZCDFFmTxFlc7w7ERke4armT6Fu7Rnq
-# 34WkS5s7Y4uH+qM7oewc6o93Lt490J+MdS4+t/5CXUMZ/vHgxshQpG85lfx96bYkemTM5/9d0ZfTvFPGE1I3FO/sRosymndEdkYWx/sXN8R7wWdrvjeS6F5c
-# 19/fG4skllOeTQgXY2hzbHAkluhA9Cy7RvfySaJamj5Z1Nwf6YwNLadcm2Lt7o7YAPfoxCwaevsjwzx246LG3t5Yd6RXTM6Wyl71xsRwrJtLCNqEzf2J7omS
-# lshwz3IK2yQb+jePdPQ0xGO9nbasC06KobvaFiVkjzLCRjVRdk50R6wDDcmxyTaNJBKRKHe7Pebm4aE4V3TGSbK6kXiv9Ju9Q2F/sUhnc39HpPeUiloY9rhi
-# KNa1eGsscvGmWFdsSI/jjInqXlR1sXQCG9LJqsbETmTLDV8P6+rlKuVPEU1PrlPp9KSdquSNQ/2794xZx8hwvHfx6qGhyJ7meHL4FOJammYT12NxQUYyMNOn
-# lCfH7EUU6yPJnpbIwNjwiLCRV7Hh/nErEunJlUDCuWsTw0OocuZE8UTB5tjwxOrwIIyXPGlhLOV4VKjX2fBOXmjDcay0YV4HwiMJaOO9bD2UPcXmQDlTrfRT
-# SYdjlL5xU+M5mxpbt124vnHdenK2btqyFp/bNq4lH39e2NDYzEGs61tQ7yT5W4dGEjCA2Oph8m7Z0LThnK0bNpNqI6sNh4Y2nCLw0cgfOD7go5Hc+GxuFFE7
-# YrWTp61dfki1k6OdDyTtOH9sb6TQ9pPXlOztU8yk/O2nNtqZ29/H5DyRqORL3ki0T4cckShaFenowOFpbnlZGaWlwjVgUooKmwLhcUWlLbzEFq6yhZfawsts
-# 4WpbuGa8gIbeSHeS3JEOHi/Ur7MTTGfn6t5eCoKaU15rPy+llAtJa//mGDczltIlKSvSBRNmc2AhNx4lseicXdgV0Q9x3frZZosojSTifTKtS1dLqB9L/TCF
-# T1brMUhFojknx2iL9I7ExiJMT0Xo6MfKnBgurWe6e3hc0T0UGeiJdyRL6yOJnZEkzUgpOFop22m8ozmyp39kGM0yqp3x2K7SNnxQ0UmidUP9IwNzdQrZaZO0
-# 8BSRWiJD8FMmRB2r1i7eJodL13bGh9n8KcAtXBcbru/BUkzphmtFDuioTGbRY2tGhqQTKGQEdtls00eJ7jU4neuZ2IfhqhsZHoZ63vuqsTJ2D2F4eUxMNDYA
-# kJRmLIZvbCxgMKngxliCI3MXpiSp+O7IwAC0mBQDA7176vqHyYlWJdHiYSwdPaZ6hjMjMSMy0hnvl0pqPQ9rJM7GlTOu2oxsTfJQNNaFtW2CSaZpmbHJaJe2
-# yUBUex9iR+SL9g+bLNIRbIsn49F4b3x4D7mjWpymqV7QcjSTXB/v7Iwl6va09cc7YuTpiOi8MzoiiIjdsU/qR5ngO2K9dWNlOMH1ko8/zUrREdupQ1kdPZHh
-# Czv7OzZE+mIb0VYMe0dPrONiWytdHaj5EBLp3khSWirUFNtDwQ6UjKVT9qGW/s4YTdOSNf27EvB2kAt2KQwthbR8gvFndIwMYdMeXt3R0T+CwnMMbya9npiT
-# pUkxdFRUSzfCbRbDcHXCfemhdDRHmrIJDsOecVb3fQbY1vhwb8zUIAR+pI+rIKbQumcgRlbnAAUm3DZlMLexp39Ymy/ldE5l7V6WyibmQoYYf2+MN1Jeddxw
-# MiPYa9yx3dhxk5QT2z2AWbkZXXFxbCiZsoau1XbzzO9afUqLzLXpbIPl7xof94wuvjZrSXabbszsqp/Y27kpwcTuzuxaM7GPIJjY/NyutVNVP6eroX+oI7a5
-# p3+XrUoZXTJeY+v4tC4zySeUCrPqEp9BiqFgl9GOrVUzJkvG+yI9pdKzztuFNstApndt6B+Od+0xNcnuwoKI5vLFIhvsTp5yaV1S4ub4JahbetfGoXj/EOTr
-# 4909aPjGkeHGRMqUMY+7NkE+rNdYVHIzJkvnSG+sc6wHUtuWbpW2VJamumO81hldm0e60SGp4fJ1cZ354ELurq3xzmEuP44B1G1riSVGECee6BSvACONoFl0
-# PF1mZmd0YaNd3bsLNsujgMaBx7oR4xUwwAxnszmCTTibuUkOFLoOQlH7JST+G0pFWK86EmErdjeOgLOMnlQeLHm8gpCriw0AHcMEfc920xrv49KmsAx3F7Yn
-# 9Lqna9g4LrzvhPBhLLQxkRzmxYwCIuNZXsdLEXO9Az0RyuKQTBnuN6mCHyJz1pOsZG9bndogkpLYdFYqpA9wNFN4nCeTw2MmsTU+3MOUglCuiXX0woDMAGTZ
-# JGYcQieJYNYsM2uMFK5Tp0sIU0yXLQruUImPaaSnATdGbKixk3wIr4+x+ZELwUadRyO2BJh4HHm4mUUhHqbDsT4R8BqdCTrBIeCqt8QiyRHU02QZtIm08XlF
-# ghkpJacsDUHpZu68jXDCYZnCZwnP44mFjw05mRLJgmMmW6aIhnta+/WoycCOdTZlg9sUS/aPwFawlfMxYUiipIRJqctmHAJj544Ht0lPbB4ZiA11yMiyxngx
-# XGFZP7iBrUPxvr5Ypz5/ahUvE9xSbcicj207dnXL/J3ZExm3IFi1bCxmESNPTyS5gQvIQWBLgr2xWOf4ipHRg0bwKUuGHQs/8+NF1KELUYKfj0Gmi70c1nNQ
-# QmYOctjMQQ7KHHT3iOtBnniHNmlP3CwETj5ckZ8/zSIe4IdS8Uivbqh3bEN0x3H8vRgGHk+uTib5dggbWMNQfx8yS67tG+BuiCfXxbuYbxlJxjs4oM0zO56U
-# 9VDP51SPx5PaEfHGzZGTHDsGusl9cUy2Qi8qKEswObmLwONTlr3c3ik3hszeiU4h+Xr7E93Gleqr66oXv4JcCJ7TRVl99ZM9EkffmgHKZtd28rqSroWphSUk
-# 7MT1JFMcZL0siJEGWDA2ozOYs01k0Y7N3zTmUhPYz4yZbm4OQ+YVypM1yKEJs1RqM2maZtllep76tIgnqqSYNOWCWmabc9Lo8UmXw+xJs04qJhNHipw4c6TR
-# dre1r1EsxAuqTYRDugs4pO3B38d9pD2IjL5NI4lzElvi+l4HOrZ47kdut7b51n5jCLz48cFDr/lBDk7oqFyWpDplDbabRJL9Qb8cVvRaMR7ehrI3T6g9+J7+
-# kd7OtYmOoT0DMNC+yNDFchDz9Jl5FejTuWuXMthnNtExn8bTp0OwlkluS17fqbyWQN8Ep6UvlZcfS2iH8TCcfZi1yBSfdbYTgafPTHNPX3+qgslu+PF61SFn
-# gi03kJDd3Wy2uYmJe72+gqVgIrZLbqjG5wQk6CBeAlqwxjgTclJM2B0pq7+LfJhculMoHQcvHmuZJRirfhy99OCnczDWmZoBaZqFewZmfv9QN87DvTEclvtK
-# ufmxRHdsqHTyHF1wqnj6UMt3OFjY0HELTxExtRhz17NdobcLThHVNpHnniKK2G+zuTA8ZSNkPtoKrPj74s0V/v+owURvfcnfE2uujIDtMqXi/VMlN2PZBp0L
-# f6I+0tsb5eu2mRPSDHcnYsOlrc2mGuEplZs21s81WdJpp4yhbaXw/fWyVpWcMk5r84V9KUd57BRRNCH6SLx0bKkfD02yr6kjifM9/9QR6yJJ7JmRbtkS5pw6
-# XmtPDBOz/P+IMHfM3RlbjudNTsJHu2TppFckaNZJ0exHnUUnafv7BvoTqHOyNHVMb4h0YOj3UOXfH3cuzxpxpMreJ5G9Jmv5dCwr7ML3SWG/KVi7e5L5IaqM
-# MeeC/ln8Psq5G3sj4zubsVd/Py+7a+TGIDRw8rEwc0BfLumtCMuVa0BvZwOp6wbvwIBZfHMHhvr5lnPs7DdgIqQcFscAHLDsgQlnSZ5hWMkHzE1MYCjWhbg9
-# ejcA1yePG6ST3OD64Q96h2KDI/EhdvgQVdL7TYDPd+njYb5YDRhWO42Zdk6rxz03nFKGbOdax9BIArnJBt1oNmhnkreU3GRql5btYWz7S3aYA2ty0oE4K3nS
-# Vp6dnOKIDOHJJ2RHEu5ielLcNiSP882KN5nyA/zJ8YNeWtJ2J8mKteLGdkp0fa4KImROwqnjZ1KflzKTk/yJnORU7kQoyUefiedlX1Jcp5FeOIIctHUiq1IH
-# leT4QSU5wfXg6umem5G0+yBivecMab/JmeSjvDPJC6ArKfcULuyNQ/Aik+wOJJny/R9yn3Cj4B7uiSfnlpGfqbF71zBf7JAXC6r25Zwgffjk+ese0U6BR9Mk
-# C8ShyBwZ6ERJ430X1AI51EirKUdLUjciqcvDnZHeuXFyC6mgNKFy4JjAVJGHmf7oDvKaQIWk5csFIfDsfXy20g5QYCebse5pHBCEs3VrmgikY9FXu6SD71FX
-# XLGm+tJC3spga4VnFnbGdheeUdiBBSfeK5ZT0ofTAhRDMFAs6FDiSFci96HJkb5k4Zldkd5k7IxCuGMlkYF44ZkVS88oTPZESsqRqKx6SaS6prxiaSRWVlWz
-# tKOqpqZ8SWVnV9WyyNKqJUuXLI10VVRXllci152xIbYoJKoprShdUtIZ21l4OXlf+/rHXv/s4df3P/La4ze88dRTvzo0+tpXH3v9k18ha476mHOWmm5ZsxDI
-# X2PNto4oJz3oOE0L1mrBjAcd09OsmZDk5Y9LAuPB9PFgxngwczwYHA9mjQdD48Hs8WDOeDB3PDhtPDh9PJg3HpwxHrRVcqau9nTdUsf06PTV031WWJqdtygl
-# VdM3TXelpGVa6hapc/qF0x3TO8cz3JlKs2N6HXISeT7ku8aDu63TOEpO3vS8nLzcvPS8jLzMPE+eN8+X588L5mXlhfKy81x57ry0vEDejLw8UkrRwTDt3es8
-# WK2yDi/lP/yrDobt/ywoH6p2ZL1cTYjuvGqv85EaV9az/H/XKje4X9R4st5lzvKCO3imL+uBM1XW02eyJA2Sl88MZL0Fyf7lnCIDkiPLM7MeFy4I7u7arKxH
-# a5kLgdu/IjvryArmcsA9viI363nmrGng3lgxPWvvSlRzJUtmcE1W5mc9C8kvRDILkndXzs46uEplPbCK85gDydOrwlkvC1cA7q1VhVn7VzNXxDVZPTfrceHm
-# gXt+9fysN4RbAG5vXXHW4TrmFoJ7sm5R1kt1YCz3wfDp6JIH6s9wvlmnngnfWE9Bh+UJqff9LeXS1jj8z9Qr66GzF6unG5S6dR1ZlppOKlh59V7nm81q7xHn
-# rS1VdGszeS01w/yB+NTvUsR5qIXjPNNSTa+07KFiKvCpib8zlO8D/m38/zn/9/vNt5U6Q//W7IfFbVTozcOblO8R4JOtyvfKFuXbu1X5ntyufM+dp3xvRJTv
-# r1Hlu7YTuh7lO3ix8j4yoPwHB5X38SHoNyjfo+eoA+qP5yjfrUnlO3yVUr43r8XHczfh41ro99+slH//rfg4cggfz/LHm4fx8dYd+HjyTny8cQQfjyPuI5/g
-# 5Pfh46VPQrT3fnw89Cmwrz2A0AMb5V3r3Gv1O9qngc4z4cW28GrQpbbwelt4sy18gS0ct4WHbeErbeHrbeHbbOEjtvBnbOHHbOFv2MLP2cI/toVftYV/e61+
-# r/1d064TRpe7jyiwT4dPBy3cp98/P2FLu8LIGveNy9ps4YjRBwzt5TwPjL/LnvpxQpY3SW4Z+dwDNOGnbBJfO4lfP4lvncRfNInvncTvnsRfO4k/OIm/exL/
-# wCT+0Un805P45ybxL0/iX5vEvzWJD18//n2H1P/RmHc9//11/FxP8ndkA6BLrp/Y5/z/jZwB2arrJ/XX9eP/Vyb/8PckmiFrMXSDoecYusnQVkPPM/R8Qy8w
-# NEgTx5fpfFR6wNSd8/P6tC1ip6E1fv1/bPD/Y+pN19+deJrrHdLfj+D6YzskFYadcXgm0pow//+MCgXOMf9PqRXWZd2zHXmG9fc1eG5TWOfD/3+pI6i/+882
-# 5zZy/r9NueJc19Ybif4fEJLi/g==
+# eNq9vQlglNW1B37uN/tkkkwmCYQRyCRhCWpCEgImEhAICcQkiBBQwG0mmSQD2cgkLK64RqwL7mDdFbfqc1+r1hZs+2z7nlXr87W2itXWtvqqre2zrS3/3zn3
+# zmQmhL62f/9/4u87956733vuuefe735jR3Sbt2JODb1+ybWbjogvP/MvX9/9kwW/mbXE/6v1I0MfPPf2wB1EA0S0bW11gMy/B28nGrQ0fyVQ4yWq5zgZRM+D
+# 3pxF9Cro2XlEE0G/CBJddyHR21OI7ttI9ADwEPAY8CTwHPBNYD/wHeAV4A3gbeBd4EPgz4BvE9FUoAJYArQBUWALMALsBu4HngPeBH4J/BXI7SGqBJYBHUAX
+# 0AcMAluA7cA5wPnAJcBO4HJgF3AdsAe4BbgDuAd4EHgc+BVQ2Is8gfuB/wHm9KEfgBcA1U/UAOwEfgDkoMPWAHuA94CjNhMNAy8AzkGiE4ArgG8CHwDeONGR
+# QCvQA1wKvAT8Fpg4RLQQWAG0A+cAu4C7gOeB14FfAJ5h9BlQASwBOoAR4KvAw8DLwH8DnwGZW4hmAAuAU4CtwK3Ac8CbwKeAeyvaDBwDrASiwJnALuBO4Fng
+# FeAnwGeAdxvaADQD/cBFwE3AI8A3gJeB7wFvAgeAPwC0HWMNTAAmAVOAImAGcBRQAcwDFgL1wDJgJbAaOBk4BTgDGAJ2ArcCzwH/BbwL/Br4LfAXwH0mUR5Q
+# BJQBtUADcCJwKhADhoELgMuAq4AbgfuBl4DXgXeADwHXWUSzgOOBduBs4DrgYeBbwC+BwNloA1ALLAfWAb3A5cDjwI+Ad4HfAY5zMCbARGAKMA9oAk4FBoDz
+# geuBe4BngO8B7wCfAgc57blEpcBC4EQgCgwCZwE7gSuBPcB9wCPAC8C3gbeBD4A/AM7zMBbARKAIqAYagBZgLdAOnAvsBh4AvgW8CfwC+AII7CAqAY4EaoHl
+# wMlAD7AVOAvYCewBHgaeBV4CXgFeA34MfAIcBI44n6gKWAisAE4HtgAjwG7gYeBl4EfAx8CfAd8FRDOBecAi4ASgA9gM7ACuBm4DHgW+A/wU+Bj4HCDorByg
+# FJgDHAcsB04GYsAW4CJgD3AX8DDwHLAf+B7wX8C7wC+BPwFZF0GmgUJgGlADNAIrgXagH9gGXA7cANwD7AN+BHwIfAFkXYx+AKYD1cBCoBk4CYgAMWAbsAPY
+# CVwN3Ak8CuwH3gTeBX4D/C9AlxD5gRJgHrAMWANsBLYBI8A1wC3AvcBTwDeBV4CfAB8DfwQOAp4RogKgEKgDVgAnAb3AOcC1wG3A/cCTwEvAK8BrwE+Ad4AP
+# gc+BvwHeS5EfUAwcCdQBy4CVwElAO3A2cCfwNeAJ4N+B14C3gQPAr4DfA38B1E7MCWAiUA4cBxwPrAFOAfqBIWAnsBt4EHgB+B7wE+BXwB8B6zLUDcgDZgDH
+# Aq3AyUAPcC5wBXAX8BDwEvAq8BbwHvAR8EfA+grmBzAVqAIWACcAncAgcC5wJXArcB/wKPAN4NvAD4GfAx8BfwUmXg6ZAGYD84HFwCpgA9ABDALbgEuAW4CH
+# gReB/cBbwC+AXwN/AOxXEGUDU4GjgNXA2cBtwCvAx0DulSgH6AeuB74HHAQmXwWZBE4DLgAeBd4EDgIzd2H+AGcBdwIvAR8BRVejDOBc4D7gZeCPwF8BzzXQ
+# fUA5MBc4DmgCzgA2Av3ARcAVwFeB+4FHga8D+4FXgXeAj4G/Ac5riYLANGA2sAxYA0SAzcAW4GLgK8DVwH3Ao8C3gFeAnwK/A1zXQbcARwDTgbnAYmAFsB7o
+# ALYA5wJXAXuBZ4H9wBvAO8CvgT8BtuuJMoAZwNFAFVALLAWagTZgA9AObAKGgAuBK4E9wB3AQ8ATwIvAfuAV4DXgJ8D7wEfAX4HsG1BfoBqYD9QDK4FTgU5g
+# ANgK7AC+AuwBHgCeBl4E9gPRG4lCUB3TgFKgCpgDVANzgXnAMWwXArXAscB8oA5YACwEjgMWAYuBJaTtx6VAA9AILAOWA03A8UAz0AK0AiuAE4zteSKwClgN
+# tAFrgLXAycA6YD2wATgFOBU4DTgdOAMIAxGgHegAokAn0A3EAJicBPORYOYRTDuCSUcw4wjmGsE8I5hhBLOJYBbRVrZ/telCMAUIU5LQVbQHuAn4KtvFwC3A
+# raT7L/Gv2NAeFFpi3EMx3b/K+KcbN8eZYdwcZ6Zxnx3TY2GZ+LOACSnuicY9GygCLopp/kzDLzfuyw2/1PCPNOByjwI9GrgO7jLSuNnErzLxjzJujlNh3HfH
+# dP5Vps6zjfuRlDjPpPD3mzyrU+pWbdKWGxlLdV9u0rKsfd/waw2/wsjdGyYOu981+S8x+R9t5O9Dk7bB5D/LyGKiDuz+JKbHdrnhX27c3N4rjPvzFDcLUcLt
+# TnH7U9wFcO8y7lAKn+twpXGXgn+VcVekxOc+vNq4a8C/xriXpsRpg/ta4z4lJX/un0ScjhR+D9zXJeoA9/XGffZGLdNNpu03Gvfl4O827utS3AUpbm5Lws35
+# zzJzmv9Vmrl9s+GfYPg2aIqwxbSKukDtkPSIoe1Cq6jD0KihnaA5GP1XlaZe4y8ytNjQBkNbQPMon9pA8+H/Lmn674a+YugHhtYpTbcZutPQOw193dD/NvQd
+# Q7Ml/3m0wpRzgqFrDV1n8XxV9FeZtwvpOMVzton+TeauknpNRPs+Is2vU9r/uqGcP8/xgKXDOf8C5FurmNbRTPHPpOMt7W82/tWgk0BvI01vN/RJoXX0TUO/
+# Zeg+Q/ebeP8hdDH9p6E/NOGvGfq6oW+Y8B8Z/5vG/1+GviW0iH5q8n1X6DJ6X2gTfWj4vzL0Y0P/x4T/TWgVHRRaS5lK0yxDsw31G5pjaMDQXEPzDM03dIKh
+# Ew0tMHSSoUFDjzB0sqFTDJ1qaKGhIUOLDC02tMTQaYZON3SGoTMNLTV0lqFHKt0Ps5XuhwpDKw2tMnSOodWGzjV0nqHHGFpj8lskdAWdo/T4nGvCLzLhFxs6
+# onS/3yy0mm5TenzvNnSvofcYeq+h9xl6v6EPGPo1Qx809CFD/83Qhw19xNBHDX3M0McNfcLQJw19ytCnDX3G0GcNfc7Qrxv6vKEvGPqiod8w9CVDv2notwzd
+# Z+h+Q1829NuGfsfQ7xr674a+Yuj3DP2+6d//MP3+n0Lr6TWhit4y4T8x9G2l58+7Qi36tYn3G6XnUYal/ZlmvvsNzRfaSNNM+NFCC2iV0IV0iqXTbzK0x9Be
+# i22YFvqB2DJVtMZiG2W62BZMLxQ6ky4S+0HTow0tM9QGq9ErdAJdobT+Zr+dUyI/Byj7HcjhZ6BO43fC/zioy/hdJtxt/G7j9xi/x/i9xu816TOMPyPp1/F8
+# hu8zfJ/hZxp+puFnGX+W8Wcbf7aJ7zd+vwnPgXXkFarDc2gyTUI7AyZewPBzjT/XpMuDNeYV6qavKKY5QvNNfvkmXr5Jn2/yzcdqGpR1Rec3Af2uqYfcsm5o
+# /kTDZ/+nvG5jpLxCF1KhjPd0pNDUK/RIutPQuwy929C9ht5j6L2G3mfo/YY+YOjXDH3Q0CeEltH3hTrlHJn57wi1k83oo6OFTqYyoVOpXGm5PVXpeu4w9HxD
+# LzD0QqXl+kbjv1VoBf1A6XInWNo/0dL+I0z7Jxv/FOOfauZHSOgMmiF0Ps0SWkNzLa2fa4z/WEMXCq2kRYYuNfmdKrSYNsq80v0cQnnHWWyvT6f1Fu8TNL8E
+# z/MU7w+OpQzF8+xYOiDzbSF5Fe8PbHSLYnveR/OFZtLxQqdQi9BCahW6hFYY/omGHzb8iNACaheaQf1CF9CVQhfSNYrndRbFLLb550q9joJ945V5bqPLFdNs
+# CS/DDL1LMfWLvxx65g7Zi+h0FYayHXisYqrTV5p0VabdVahHk/gL6CSL95xaT1RDX/5O9gi6/dXoj11CC+hkCZ8k5c41+cw15c2lIH1P6BGG6nznmXjzMM8W
+# K97Hlom/xvhhJRi6kBqFWrRaqIPWCc2gIaEVVGUxraE5QqtpntByqhU6m+ZbvCfR/VyHHXFUaAZtEjpR9GKdSb8AGuGA4v2zrt9C7LI1XUgPCz2OHiEd/qnQ
+# gNRzoekPSCvtUZpfYDG10XKhRbTS4v34NHpP8Z5c57/Y5LMYMX4vVLd7MTRLrsX7p2PpLMU0h36ueA+l61Fvyq035dabcutNeUsRf4PSdIvi/ZbOvwGS7RG/
+# LqfBlNNo8m009WH/74Tq/BtN/stMvZeZeMtMPsuQ71eF6vyYXyD7Cv2P95ynYH9yFu+VsDmft0fz7SnhHSa8B+HHm3CH6PDR/TuHX4TwLhPuHCf8OoQPm3DX
+# OOF3I/xCE+4eJ/wJhF9twj3jhO9H+G0m3DtO+BsIf8iEZ4wT/j7Cv27CfeOEf4bwH5jwzHHC7dhIvGPCs8YJz0P4xyY8e5zwaQj/iwn3jxNejXDPTdqfM074
+# UoRPNOGBccI7ED7XhOeOEz6E8HoTnmf481LHF+EnmvD88cYX4V0mfIJpQ1VK+PMIv8OETxwn/A2EP2vCC0z+qeHvI/ynJnySOftJDfdhA/eHmxLyg/USMaLt
+# +uyqrUFB4820+vx3QDZ9zr7QZXQGeZ0BqnGeQTWu06hoywLnBgo4G10uZ6HraOrznwUp9aoFaiVWhG00zd8CqfdZfRV3k7J8KmJdQ21LkXvoQeogn535S0AL
+# 7dORNobyvfYau4si9n5YIj4qdWjXZRSxbUWqzdA4SBW6ETF99oh1BXEOq8jnmFbRQkMOnWOuHdR/CcdxBF3LrJLOZsQbpGH4ObwBvVQo54IKf71os0365dx2
+# PYc2KEUb+H21/2KRSif+OPzidi2jG5Qd4Q7aYHPSOrtF6xy2ZFwXYjqAqxB3qpwXXk9tYTu1RRzU1u6koP0mtSpq0Wb/2dwzjlWdNnFz/05b20JVbehn1NHv
+# zJIxmSJ11E+uw3XtWs8M+DulPAt/zN9j+Jv9i+DPSsa/7TDx707GX5wW/4Ex8e2Iz73zcLs+a2y3emGjhKit6kmMSSXmDNe2hHy2zf4TENNrq7HlIKRKpHlz
+# 6FxIrE/kgPWDjpuVPMfkMouTZT8zpmyvlG2jF9r1uW27G2W7V1DbbpTtqTBl7ySfJ3R1PXaii6nQU0+D/ueh6bwqEHi6KGBT1aph0P8ic5xzO6ZQxFlJg6Gv
+# Y4fkc3HqLej3UsvlrHFmELfAiXi1ThuV2tT0UktVvmW3q9J3axy5yB/t8sw5bLt2JtsVklaxPrXJeSL7LVop55+Jtv7HYcbl9eS41KSNy38fJv7PkvGPTYv/
+# /mHi/yoZf77ET/B/m+TXpuXzh8Pk8+dk/CVp+fDBuOY3pOXj7Bg/n4xk/AVp8XMOE3/CYeJPPkz8omT8hWnxZx4m/tHJ+MdJfLuEQGd26DP1zaHl0J8+WFg2
+# aJFiWGTFai5yuRKx+/xDiAttF7oaFlLQcpJ28bMSodcgjs8aCO2ARMwUe0HnfWyHPmfmuljQuG+qzaEQ8vfRhpAb6b4qMhZUrwrfL3xXCr/FGuXDT9empPfA
+# f12KPwP+Esv4bRtKvGijw8zxRlOPdupC+2qpbdGTeGIuzGlb+iS1VaAu0LyLkI9wS9sqXcJR0h9F1FaJmRDaDb9X1SrEmNhW6aFAoK/iVlpstVVmUMLlpYBl
+# 3HN8wrVZWWKfVPH4qFnzE+PUNs44cZ+t69D2Sjt1omysGPQ0yu5IG+MzDjPG0eQYH2NkV0memzq0jVWsJkC3DIR438Hnfon8Bjq0DdfnnyE9nyPvT3Sewx3a
+# ftugMlHetUndyfme9f+h7FyIvEeSslMMG2QgNB1xNoSCGGmFkT/KjPwU+P9Co/5c+P+c4p8ASfpC/LnkUxuKJsG/QI36A/D/OiX8CPh/keLPgf/HKfEnwu9M
+# 8RfA/3JK/Cz4v53i98P/nRR/PvyXpaTP47PThB+SOzkxA2xB2p5oJ/jZoocT/fPVDm1vtZUEEf86iVNom0CrKqaKFGdBrgtpVeVUekupg+tA2TbxS6yJ6Muj
+# MWJ9/iqJ6TTzZC/yfIHzXKTzZFkoxLrQ558t7na1kWphI8yiB6ltzZNU47iP2hZPQc43YR3DyrRkTtFt4OTK7DkRratRN8JfILPnRJk9V8GfM5oiUFV0CTgT
+# k5yqonPhz4d/j45hK1PKVqvi4Oal5LsJ/slJv8zKcNviCSkx1lNbfbaUnCurN2Ks3OAohiRPQ9pJyZgb1HT4A8k6nqJK4D8ixT8T/qxkDdcpaITF/mQN16kZ
+# dApbDsiTZ//NdKLF+WlNwO4jKOFCLhW3i8tP+daO4/oqboMvS8bDLuPLq/CdMi+fVQn99c0O/U52zaKQ1lBnBOgUuNsWFUM3TUjoKtW2ZBpVFXE72yonJbm1
+# ykPsb1sCWxS1U9BTgRR9xqEBWrOkRGrJoUeMCT0CoTOTobondOhkhOqeYD+3CKNl1So/cbxVS4qkvUg1x0+rls4gbq/NnmX2ZOulnR3yHotl+kcd+l0vy3Bb
+# ZSHk7hHJd44/U6S5WE1Erw6EKkV/3A9pTsq4pdS6qnQZz7FZRr+93aH3eGzLsgWzEC4+j9vgL5Q+T+i695J6tUz0XEI/fpjkX5ymbz9O8isMX7+l/r0pL4AS
+# IG/+acB0+E7xh6Q8j4yrRX/p0PZf2wB2GKGttAO9EsjhEc5WAWobPEosaNYErosK7TNgAW6SnQRzeZ/QNnwk8f6g3uGzsaV2gc3nLnS3UNEFyja3ZDo12t22
+# WjvkYXLb8CzsZmSP4PTZhRdoGy6VkWwgr+NHa0nVODHWW0rpR2sO/o1HrdHxls2mSt/OVtlmj1yC9vHZ1BGshdSslWpWC9YVm5wfuKP6PSb3EXYRDUfThsYj
+# KVBRAm5EPYdxa8UgB3IitueoFUIdKJpsmymuoOpTvIvJx65hQ8NRVDK9mQKOIA0K1+lg7izIwl2yrwg6axWvN1GJXQodlCH60sH7JsdzNKeNNVqxfTYFHSPE
+# 60obzbRTUsYKono/HKBaaIRs1O0h9Ot3Wc6sGos5g6HvoJVeW7YtsX6Gonp/FKGHscZ50WvVkDIvdIwd44WxUtkqIRMzo3ov+x3/Zv95Iud5auLTP6wpx3I7
+# H7UI+LNRdjZ0ru638qh+3zxBzv0QjlgnoKRj6JylbI23oV1sjdvNrrLC7rNJzRXvBG3S6jrU6EkeRzlxC9IPpYfsYr8/DX5f6Ck8eTdaSzz22SrieBplzEdp
+# nLfN7GT9Fts5G9GXXkeNwytaoBo9UWtDvXKzbYGSbNsC9EAE5fyjdVswpm7v0eHrVmMfLbOGy6zPtvH7StaBYsdF9VlAhM7EzNgmdgWXzzSgTAusQkvv1y2M
+# aLYVsLItfUbBc3mCyK4Nu+EW5MVnkG6aSG5VQG5rEk22TaIptkBifjlqgiHIxFSrz/8Q54a9FK99E6yIs5q4hZiZrkBB1Zb+hM8ZdJ2gSpqaaXNFE23x+Jwx
+# Z01K2DJVsrOZJnvLqNXrsY/GOSYlzvBh4tRSxFVDNa5K0GNAy6jGeRQFnf+jNvt7ZJcddF0laSPeY2S2eMnnTc9jPvEcT5QVQytKc4qxkwuqqZgp50NuZ5L2
+# T0r6I2hBQHaUTpfPWeisp2KP1p8ezJsXpORB/zO8v/TWeOeB9yzzvLVe6JjPuCzUIyPimydy8Dx5M2szIQeZl4iM/oR8mSwHz2eyHDyPmIUZkIOMtw7y6vU1
+# 8bOVeCFkx5txzFe+f5D1/v1U+h0eE4+MiZumhVr4rISmYoeuGtR61xZeOTBiGXOfPFrxmoDQjJqMv0jbM8jni2TOlfr8gLxZtVmoT5auz0fky+L6/CCL6/MD
+# xCz0Yc74XDQhE3MUhnFpJtfseQnhml2EcjOy7X8t/V2lLzNnvs9JP80O2mqz3bTAl0k/9QXtNT4P5GEpvZrl9ZXa3/J6lWq53hf01fgeR/p/Qyt8Pu5BH3mz
+# a7Lvlx70kS+b65oNCbNy7BSxHyv1HYL2r7WfgXRxaF6f3Qq4qWi5Bat77o7jycrlM2B7rjvPjhj8Zspnd+fD4vbfISNuTXBT0H2p4vOuS6TvSqioMVAz55JC
+# anTac3gNmiD8iewPRNxfpzmX5FBgRqPd7uTQJ+Qcy02WnS2Ivdgzleay+y3KVVbATm57Hrmd+WS5J1Dp01w2hwYgRcfKfN9CpVIjdVGEjpW5PyA2Jp/sFyDW
+# 06JXPkareV3bnKHPMj5xab0EGUM8rMuLSieLnDoLRU7PgJxyv/JcVsste47UIeCaRWsOcu/pErmXaiDTtflYH5wLyXLBDq14lAYdPvdA6D70SKmDeZy2Fr1b
+# 43SIlfEUveVwmLzVEOf62t84x9p8Pk1xW/mySnv51CQkukjkMJNKXalyORWrHa87b/C7aHmHouQugh1/fMeFLRN+Nz4VOf1F8TshReXmjk+1pfdqNnrQft6s
+# Zyx+vm970J64E3dHVJ/hR9C/Ock9gqJ7zFpXY7GN1id7tABG+Rb0AtruHxbNWfppwMqxLDkn5VIyZGWSs7GoXvf7KvplbeC0eyVtQMqhZBqP0dFEz0T1eXKE
+# HkOZ38eOzacKVQP2DV7Yb8ugOV7hXWHFf1BI6T2oxktId7acnek4fPNwUZrvsTTf42m+R9N896f4Nvsfk71LjB4CdzG4j0uczSl2YIweocAnXfRv1EV3oW0b
+# aRMQA3qATqAX6AO6Af7rSstrbppvXprv2DRfXZpvAdZDpltSbM33oum2pkf61Ua/iCbuaPZAdk6nth1PgG6gIr33WRtQjRhylVtkDziq6+3kaivNb8RSV2Nv
+# xDyxLHNu7OL9uIspdMAWmevzqNbKoC51n9gg3XQvxRzDVFoWoYvk/C/k4Bmq11S2Z7roPtTkgpSwMoSdIzYip67FKh6Bbd926ZOyB9kBLRSzI0e72JOPZIl9
+# xKezq0V+bHIvVdtaYXE7xK3or1F9x7Vt6RNodx/a2wQbYRkVLcqFNM31o92L2mE9BLCPrEXtg3RQVkM5PbL9Vs7VK9jSQC38IgONtNFqQO0akVcJNVp2qyqE
+# XKYEBlphy+WitxtBQ4GjMWdyqVDpVis5+c+AJXfw4MHzeLbzvopTZIldeJyMXavMBZ4H2Z36Dq8eq8WQqC56AFrqPr17q2nbir2zay7q0Sp1gw508YrOPa7t
+# mAGV3udnWPdRVWgyRSzd74PK5yp06X53UYYK2+6lCQ5YkC6bo8blBFW2Gpddys2S91fHSB3rk3WcijqybaX71afa6Q6UXUvXohb1FLT+LBojJL3WzGdd0Boh
+# HWZzKA6rkLATKDWEUkJWJEP2ImSdlRiNGJ1seBfTKK8do/dxyujZVMk02DKOZ7FvaXVg9cFeAPYlYp6JmM/TaMy1qqRDvwepUBx+IcJfSAk/PTXcFrNdCt5p
+# Y3gjxPuSoH2BFZhesqYZ+xKHE7BY8y1ycK5flfUuBPm5g/T4DaIVzYnxQx9uxOjAqradILw4dm28ZlXJvuIUhLXLbisAf8R2srhtGNk51grksyIln0bEvVBG
+# 2RojBWx751uPLNnsbxTr9tFQvvXu4oTvkVAdS9eMiHVpQkaMLXwJwiO2r8KKGJGQIcU6eVS2H1FGppMrGMeKm70q5qNi2bnS8uLJb4zqO/Vddi3fx0CyH4Ds
+# dKkH4Kugtj1PUq0HNTkyYg1Dt7jRnvXSvmuw2tRaPN8int3Ee5DE/taUbzfUaajbddJ0p+xPpEazUKMM0vcmFN9pNbJ8IurDa2ii5Czk24aab/avxbMd2rsW
+# 9d7sr4cvC729XCQdOtJf6uB67UL+EasJdQUvoHlc11ybG3oA63toNcqO2G+V+tr4rZx+/ydv3aY5NodORHjA2lxxBnmsCK2hsbmLP6/UFbFfKS2xK96FOyBx
+# sCgdff4R/d7PcRX2s9mUuqfKt3OvXCF+jnm5DvF/xbxTxA7WfiK0okd2TtcJT97yTCu1AnkRR5hqHSg7X9flet7VOELSonVIhT3WH0stNYNrvs4Zcd5KnFqV
+# mHbazO5QThfW2rid6yBJa4l3hK5cnee1CK+FTbi54nT0ID+5DwYgC0NUZJtbtZkaHWTVOlCraKIO4jst4sTeO/QyrUWp0AnOXdI3axXvM7TVr99aHW/qy/UL
+# LOO68QrGdXOZt11rXRHnHlhsVdgd3Yy5WQ56C+iRsAJ5pzhe/Jsp30XHmVA3h7pBJdQdcd5C46fTffCWZanSa7V8JeRK2z3FMleesRJ71h2d+t1DW/GTkMRN
+# Ml9kDsyJwN7R2j6EmVpjHQXJ3E6j/hL4L4ZdPYkSKw7XhGkijuSTHSH0iho/Tsq7B+z2HaZOl3fq7wW4Pjwz2qHfajCrInQq6JGy3tbYZ2CdDVTKKhsKhLAD
+# oNCieoQHqdDON1v47SNkUM3158ibR7ucuvJsP5UCuXxaGLC9BeOu9KMs892GT+pRibWY6+Ggm1APvqcUgQy1K9RBOVQN2VREXQf3QYqoq81585+o7VPUSf2B
+# igKB+uqqTzHbGm3KYjmcRb+mQOL8AfpSv3EnOXGYiryvo/HD/Ai7etywGvomBSoaHYpCa9Bix3MUyG90KkeoEz7n47wfcilnaCt8rgchaZdR2+dPSk4jdl7J
+# V4jOZakKejaqkiP1SrPbrqVrG1OEQ9o8Qe/JqiQD+31fNbX6MixDHYbKqnd/Bsf7qQpmuJTJ1xfM7FAl5Trft+0+H+d7tp1tgmo5EXzOpeV1p4t5yfsLFtrk
+# KHTUY3enZC/fiJEoxMods9+J3j4DPYz12r4Koz+Z2g5q++1T7EVrsvMQvirpL8xG27O98k46W06C7RTLRh5AbbaPirO1bZ0tO6jjJIwlFGtL9mDoOfoDBbM3
+# W+z6I+Vln/G3H0hotgn9BLMpIN9FKPlGaS1k60m5h6LkfloQbflAvrtiOdpp8eXmDxTJesD7pRchV5eJfLNcY22nG0EvBD0L9DzQO0HPktqT1H6Y2q5m+drM
+# 8pU7twoyvwkSppQVyoMtaI+m2YJ5dq7xnMXrZcWp8axF31xmZPBqu09FHGeJNFxvh7bFnqfG0SA7Tt5lOlF6nO+xQW62QX5mg24Fxex39YPOBL0CFLPfdQ1o
+# IeiNKLlX5k/JHNhE7ji1um1WMWb/QAXRNc7NFfdQheXzTFvUQife4PNw2cs8WOk8N5LwGvX62YR+rZRvwnge7lR6PbfRm+ivY1RCH7il33jFmkXlqm0X7zOO
+# VEWwsauLZijsM6BGahxFimdtDU1RPN9rrEmK159VYu3kgnceeNkqIBK/0j12fllIfR4lwmrpz6Yn/4jeOQnhv4MW2Ykc/ge0DfTXoBtAfwF6Luh7oJeD/gz0
+# K6A/FslcKfbTG5I29QbDBcL/ruTF8SzxvyR5Gj9q/QxWtssh/U8n1l85L7/QyW8TtBVlwwp0LsbjKZrW1kJVI/rU9BKLU+9B6haqsV2PODugJa6mxNpYY/uK
+# 8DjuPDf7IYnOr8jIXLBUr/LzsMqHGqchnRfadRpK65b1vdbeixqdDwmMIc05CI+CXg8aBr0N9FTQG0B5dVwNugb0FNAT02y5i9i6oHMocVrKvB0Wj0o18p4v
+# b8Uj1uqEleYJXdOAXp1NhZ4GGqzYTx5HxHOK2Kw7sSJHPLdJruvcPk+hR4+rh7yeGthegSI1sRh21BYnn0FEPDckyjR3SUrtg/5L4U+8AyrEesnfcHjQ3jnm
+# rNeipyx63BJbk88U/typv8lrW/kkZtr9cq7Ab43Zuq2xJiROe22BvGP4jZ/2OR5tSNxF4tMG5eD3Vv+JdJv9deBmyb1EvR46uvS3bu3Yv9bQEhLrZGGEjh9j
+# J2r5go1h7UK5WC8t2EvWkaCLqNhWg/l9PcuIfVfCxlM8BrmyGv8HrYJeuBXruXvc9dyBUG0N6bq55BtRnqdLzbpNFOjS3zzyrQV5h1MUId0bi0hb9NgH82mA
+# 02gq2yNVRutaXINFVq2U3oY2se1iN3qW856MvM+0sW79IrkLi2FnH6S/pvjL4f9bwq8CVklJM3ZT9Yp13yBVQvfF1NkYozLSIX+kUf528MtlnxXIL1nLeyyn
+# FXStl7c8m50c42IKqt9J7twrMXU7UmCf6Myz+Gw2LDzIu1oCGd+LefgMBUr5xLvV6bFaXR5H0PmYnLyHPdDBniUUOLbka9CXvr2ytra6MhyAm2PEMnyQ4tsp
+# 0FzyPOqZ+azsFzPJl9Wa5bOCWR9JLbBzzm7N9jkmYzUDdQez/yh8rFP+Vr/Pa/m9FPQeZXGO9/t8nojvEbJysGeA3VXs5vsSE6BNN4e66HweZayEkzEzEYbw
+# AX8ByyLCJoyGeTgsG2FBEzYpGcY9UTIDdXXeID0Wlj69NoW/O4V/XQr/6hT+1Yl9sdJhnSlhlyHN7VTyVHOiL9ytbqdl+oHdjslu9IPbmWP6gHl+bvsdMno3
+# ysjofJek5HuW8IPOipRRPAMj/YfkSAed/6VGw1bpfJ7ilW4vl2eZcpPlG+oPuo9SXP75TrY8+VTXj76bzHs99F04pe+QX0Li3DlWehoH0tgPSRNUv0+RxLvh
+# /yTFH4X/0xT/EJl+gns2wv6U0rY/j76hcX8ubrdYhv8rbg+0bcQLKc98U/rgx+TzxrwnQa7+IuH8FieYmWWNhrUhrEn8d4h/A0W8qE/mBXKaouOcAh7qnHlH
+# Sp6rDe9PNMprIS67pIznwEoZsx/bmX+e5p+KPnNnos/OkLDLMn3umHsnxiVKgfUlD8FuzcJIZGVarbZMzK3MnFZnph80I5jVLCk+lBRYM91DZGXmUMnPeLZm
+# Wa0qyxFUbRKnIIt77XyMUlSPkodHqUHCzhfJOkeHPaXDJrurRRpycyxqdTlzAEhCV0p8rLcYBS2Jq1IkcUfKrGi0Rvm3YcQ+ToyYs+RklONyQzd1S9otbn5X
+# BssAa2/Jvc3Slla3C/WoYurg+khd3K6cVpvLD2QE3bdL2ktcnPZ6SkgDt2+yaw7XG/mXWqO67wbkD8sHa3fECYvHyfthWDxw6/V8pVnfMWJAjXM5KGws51JQ
+# WErORWKb1DjrQGEvOGuMvVAttkaNs8LYJUcbu6EUFBaUc5qxJ0LQWtgtQdK5jhHXXlPHR0Wjbk7OFidmi/OQ2WI0AtoRR1/arNGZcRz89hR/P8o4TspIrCqt
+# hHLoF9JfysmrzDZYgcfBRvRTSQ7q4uyHzCjImHIEbSR58ZmE9LlN5QRt/5ty+rcVaTHbizDGKI35fjk1vELOHDX/+hT+NaT3yGwHnI018G3ZX3is0TXva0j5
+# IFL9WeaNPkduNTyfNcpbLyUEVEkAZVgnqYCNSwnZOOwiXbqErFGj/AukthHrOVgNWM2icvZoOVRgAp7OwMxWu8MVOAZuV2CZuNvgtget2SI5ITmZ3I30rbBD
+# zpdzthoLs8W6CHS7nBbX8Bmc2PKbpc59/gG9Ew8U2auX8N2QRjtZQcevFL8ltJs3A8NyA2CWvEXkN+FFJ+W6/TRnxCenoB3kqq+xTRF3O5UW1NryqOikBa4c
+# Cro+w/7Aofgtg1heyOskycuGNHJq8jLXoiSCcbV/jVrtlgqqD0WL8xumiHoENjTkzMqFnJXAcmE5K5H7g/dTkbz9K7YyEOY3YSE5379f7jv2JG2mh5VPxtRD
+# d2JM+Ru0IPo1qI6xgrDzg7YXKGh/ioIOh4wz1zTmWAqt8BNK3C2JOTDDhPd2Cq/J8N5Qo7w1hvejFN5aw6u0Rnlhw1uYEu9E1OEblKhD0DldTsl12GkIeykZ
+# FnCWdEF6XJtlTzVIw26OcyVsqaBL6y4+owp64qpkPXRMBnRkhlfOD270+lwx11VUaou5r8LMRh08/y1tupE4ZJnh/TyFd7zhfaBGeesM70RrlBcxvLIU3umG
+# 50tJu9LwfmPKCGwt2boCu4MINLoLltjxTB2BWRHvOmr1ujyB2oj3dO1qinhXate6iHeZuCIe5OX9seR1P9bPwEak9sZcA2R0A/phqyrZqM9HbnRzDXZJ+3cl
+# YtgirmdRn2qLe6vVpXvqWq/PE/PsAX/xOPybwV8ylm+L2W6hUlfMvYdi7puBW2DhLid9LvUXuJeKnVqyjlN5nEHvJ6JP7/KgBh4j614f5DkXKz3L813y3uB+
+# 3o8hLZcWyXhOxjKYcbpYLo97eQ/5f6fjWgYzTvvn07jOkDTxRBqXTuOSNPFkmqDt6WRvBl0Dyf6Ou7lXKqW/KyWGXWIsHxOjQmJUSAzsUGwlJ/Hdla/zCEvv
+# 5ro4VpXEqkrmwxoy4kIsl0PHcvCqMkdizYH+qMQ6xhZfFWhBIm/F+kbWF7dPFVsutMdt9EeRWcMmIU0F0hSZPKaAziF929uUnZoL7HQ3cvEaO91vtJA+B+41
+# Z1W/N7el7fKNqEu+8fej7/mb+ixY2D8Qv1++Vfdjn/h7ef8/gbCwQedNQm4XKLrAooctes5G37PRz2z0qY2uttMT9sSa9VGX/j0U7BhS1qx6+J1Jf0LnBxS0
+# vi1ifwRaY27VWmrEahp0fi73Q2xp74QbRPOD5yzqynV7qWrERezKwBpwDCyYGdTodqLfttAIeeXdJYe6qXqkFHO70emU98z6VtJO9MxOztdV68J+yXVpwo9y
+# cmQNWU3FDg960wdNx7252shYtT5nv5ffLfIaGbT9UgVm8FdPrZZTAQ5+P1fh1KvSSoyJF7lkjRkTfa+2z3yvouhKJe+0+A5mN8nvUQTpRazlL1C7NUh8BzBL
+# vhaPWVsoYAVt7qTFEbNhzbdZKX7sa2yfqVH/3oRVYwva+0SX1wu/I2EBgl9v6f1vxPWc2FgsUfVOjnVrSqxTZIcWcI6GXpK0IoO2OqukLdWCsltmn42xvwnt
+# ORJrXT/qjtXVXo4x/iVNO7GV8yFVFFg9t/JMzPhH5H6tjd8YwfKrOrGAAjOqwjkUmFcV9lKgsSoM2S/bLG/gS2dtltudpdM3yy9PlRZtll+qKZ0SdP425Qba
+# 2aqk1Nx+g9Use11XAGNSZLTHFvna7n5+66zLtlXVo5TZxTa+y/a+GghtR9hMW6Zts38dRq7Yrr8jsMMK3CLfDHRQo5PfMrMr6HQZXl9oF6QFYyX+avmuwC49
+# v4Xvv6vSSyLE7X3InP07aKNjkG0JOkq+VQhaf6CB0FXQBhFrS+ILBf1tgtTJL9+Oc50sxEddrc9ooOJMxJqp9N1Qvst8pfy+F9++udbiH7TQ9+phf0DOLkq5
+# E7NI7js2UI39LBoMfZPapE7oh/hgaJ/cqiy0w86nXeb90Ep5D6zfiHH9zVtTCiyRkfdfwhYCJU5jlqqENZye9gKTdptOuxppbYm0OmXPP5ayPS1lMdu0vdqm
+# HU3pKHTolHyXlFOKDTPQ6rCbe9J812V5t75fVIyZOeBvl69MnpTzOd2nHJO/W1yJeDv5HpPvUqrN5JX1IsSK8C05H/ff23KmjP7bxrXKFE2nbe2lKVY41+xV
+# W3qbTHyrJA+x7br9S2z6fPQ1G58w6rj8ft3EtfOeJKh0i/Ns+vTuhzY+f9Nx+Q1B4gzwDRufHuuRY2k371Xtpi8d5harkylkzWXC3SbcY8K9JjxjultOpuVM
+# 9m3zPYg+w2zv1r8NFoF08TlnhdyCb5FbzqWzAtSIWIXEt1FvkFGsgS+idslXCvobVl3/C6X+uZab5hRlIcatFAg02mxW6ptgZdNfBM6RcZwjd6QZfd3621C+
+# WRVRqIf/B2YG3YcZxHcduWS+60hye9ordx35NIrPJBWV/p7f7+v2bEFel/JvB3h5vC9WEXpc2nW73BdsoEBOwArYaoi/i/yWyfffU/O310B3mPwxn5bC/Q3Z
+# y0Scl+j3zDbWUL8+OOh/Sd6pF9rZ6u2QU+4urFZL3XY1Z+THB5m31M4a9nbqskfsN8mJttO8H2hzln43Qo+m1e3Lr9Vp49TqtP+zVo8lauUt9KJW3vekVnyi
+# xLXS9BlQr7w14Vp5pQW6VlxDroX+Cgj6yKFlusGWmN0XyuwONEIjp72xnxPNJD7rBt9KrVWDM+LYQzWObx+MOG4G/RboLaAvHkx+1excqkpmaisrajNfNdvS
+# tYmJi9WmR1YbOaOx6RIabYm7AxdITRK33oLuXlUyS8cdsel3o8ts/G5Ux3WhZwMnN7rJXejWHDd53ZtD6+li2b1ye/bA5iGVek+gwR2INjooXdchzVpJg9mD
+# VgZmcO+k90JgeLxUep9cI30SmNdIOlXiHVYDZsGRB7PkbuD5csdgxJaYdw9269921PPusX9q3q2VeadTPv4vp3z0X0jJ9ywXJ3UYrwkvdOvfytRr9SOS8pjK
+# yqSbv2TrCz0sll2hrND8VVTprzJTvjccXb+D1gYr8a3hLuIv/rV1oBIru9y8LH0lS37fwCa6rMC8E3LQt7v1b1tOhh0+hW8YWrWOHNqoumAXPoyRXQi5dUkN
+# HOAshN7LEm6towb7dm0Typ7edqbiFYNtormKT9FCcjufrTw+85lTX0DFthxYH1Nh97KNVCm7f87fxvfzHbA21DnEVkg+zXQUO/h+/tly75n9EcfDKBN5OPg7
+# xK+n2IiupJ06UDGH8m0xxMQuCbUP5G90dEmNMx1TkYdLfsNCyf3POtA2uctik9//5HdPA+b7bov6z5vV3Y99iVPk7p1u/TujfMOqBjy+aRTwl1oBjAekwtKS
+# aMn3nfeJbfV4ktMXekA4jx7CWTSGs9HWQxvtnbDYemmjcxNtdPXRRneMat0OCsDC43f5eSJx3KcscWLT2rXE6dV2FWSMV5fR74D+t1v/Rqd+5+eUHXtq3ReN
+# qftGW/d45cj3QKYc4nLIlJN4Z6di+g5rgGrt2XJ3OGK/h/gOPcsOyrTH4M8SbiCn1g7pseudHGt/sWJszyX32a02/o7aLudldssnt+aLrXxIQyktSZyHSY5y
+# Cyyn2A7poXNFeuw0015sh/RAnll62L9RbZTvpPW3SLmmrmIzNOtV7e/f4I5Yl5hfK6iSd+iVmLunaVv2KLbMKsWyzRYur2Ah+KeFjte6ATYM/2bBPpZ4zGes
+# c+o0+V6wyB5RN6W9q660AoFmGNajdZ0R0791K3Vdqa2Df66u81CrDl3XivS6dvwDdZ1vh/TZl2JzH1Ed/2et9ffVvBs4NqZ/Tzcw5nb5JnPDPCa3zDf7N8jd
+# df6V3oCKqTtps8y0zVgloB+t+yE93+P36xZ/vfZtcW0G7wm4eBfLN7ojlt7xWObLNuyLrdRd39wlWfK9ZIlYilqb2vSO++M+/9fg3ggNyLe9+bfAuq175TZx
+# TA2D3wDaCHpHyr35LPkdG9aj+p2yXX5L1sNfCKpZATUrn1p+5eWhyypTudnNG/eqvOyyBWXlqiCb3uefJ82iBzMc5gdzHsnA4zr+iP8GLx/t3sTOm8X5Ozce
+# f3DD2Vz2Gu3gI5eLPOLb1lx248b3VU4+/ZmTf5HB0Xf48LjAx84vXOzklPQ3Fz/v4MT3cmK6S55fMONv4ryAS7xISryUnZeJ80p27hLnn/ibiazt9FsLvrqR
+# fftGRuh8G9x7yvaM7I6tj9HzXN6LXFIz/ZHdn0upL/FYvKgf7P8vm85oP/usM+efO5L2j3bYwR855UAdvcMxRpo3tajGnJHdZWUSXhaLrV9/KV3GsTaVlT81
+# sp3/0Lnb6AHstvY+SXtB6vDkwh61y4Odz9tpSllZHT3EDXhaTcnefc9eukNaVVdWpyZlP3HgBvoNuuv4sjNpvyXNeNFh8W+3fFWBbFUQ75Eb96jCHJXDrhH6
+# ayZn/HUlvxh198U7bzigAtn4796YygsMW2ddctUN603cfa2x3bFNcL2mgoHvHohdqnKyY+qobDUh98b71QSflakKs1RejsrNse4571v0fSf3fBbKPXp9K12c
+# JZK0nn7DTblnPR1BWdvwz3qHtj6xbaSsrkz/Ky/ftu2cbdZjjq2QyizayXLwxnE9zVaGCkBiFhxQ/pzL6Fmudtm3Y6hp+b3NqAg9yRHXl53ajG7Yt59e4wjN
+# G0bq6pA1/tu7V+VnH4zt3Vv2WlldVbNqzhmpo3/nNM11rae23FRWRj9n36l1dc0rnniv7rWWugMj25pfb8Gw7B+pO7hgf92C5svO2nag7sBrT3zyeu8CekCq
+# cNYN6ogcepkFV03IKWuu27iR7mRpK1P+QPOGs9QC/z0HVV2gubm5rLll5GBl8/q68m0j9CbHUaGcsk9btt2zvhmlWJPVFAgt52T5725Wg9llZXvrDqgJ2XtV
+# afaI8vtjzetjB9vvoW84Of+9296oo7vYedZrI0j/CT3GnlP3vQcBwawYGUHn7Cur2zeyFzKzD32kZmVv/PnP9+/bt++ACmXv23tATfbvf28/JDLG//YeGNm7
+# dy/CJrEAHMAs37ePhWFq9sEytSp7f0xyhHcfvYy5gcgH9pWJ2JWpvNwzW8v2Na8ftLZ3Y6Tysw60/JxGMO8PlnGmiKpy/SrfXy6evSPqKP+ns5vL9u17HSO+
+# CQ1t2Y8GojLvvaxy/LM/nc1Pxgik6w16C9ph5OWpG1CECmbHDtb9sazstTr6CSRs9wbUfx/00yeohAr4sS/Oy2pqarLOOh45vrJtd52anrOz1upQEzGlLuTZ
+# kLX3TEg3twRTiD6wi+DQ/9pZaTafiXajz/HfPtrFHfrtvSxet6AotJS+7cDseh39UNZ8aWzvtvvvGeuMqYnZT+7TOcB5YP+B1w/QBTp1i8EGepVzHtm/gV7B
+# LN1aBrkpL2+O7d353gVXQOL8C8tov91pfovshiduuOEGmRsbWg/Qj7m6NzzRcoD2QLfML2tuPm49pkEAKekBB8+x+fesX3DDKbHY9tj6vXRNOuuGMvAuc7Ea
+# kcl2XGtZXd369es/KNv4nbqyZmHWlclZz7HmO685Kb/lnvjNLvkdGvO7FvPld5P0WYZKgWXuKZVSs+Sl01QJrwpWa0uS1yJ0JnKwGdpswthlpfxWUYPJ22Zo
+# vqETDQ0ZOtOkn4k/K63OypRfJfEcxl1l8tdxFhraZOpwjIQdZ/JuMr+P15TyZ6X0zwzz+3tVkpP0RinZSmdhDzWLbEcunE8OPNhbTupY/sbcXdfeE+uLDS0k
+# Z52mFmI5F69Z2nTCavIv7uvv297bPxyv7wnH45UVh3AqD+FUH8KZewhn3iGcYyg7nTNnLKN6LGPeWMYhedSMZdRScHE8Huvqi3aEOmLhnv6uUHt/39Bgf09P
+# dBCRh4f6Vw/0x+BZ3t+/ifLqK/BvTE01tzKdW0WT67vDQ63ReDzcFa2P9vSUdwyGt56wJTrYE94eRxqEnhDZGG0fKo/F4enri/bQEUulDo2xnqHoYHmsr71n
+# uCMa10yCyeRoXNyyuoGsxkaghRQGuwnOphayNbUcTwr/QX5bwGppIltLE8LBtloQ3oKHvYWfDn42UXVLe3/v7Og2lBSePdAz3BXri8+Ot3PTh/p7o+iN2a38
+# XC2s+v7B6LTK+f9Kqqr5VP/PpxoraF9GJpVfRibVX0Ymc7+MTOZ9GZkcM5+W/L/NZM6XkEf1l5DHvC8hjy+jP2q+hDxq/7U80hXWfFr2z+cxno77lzMaqxbn
+# 0/J/PqMV4aHYlujaWEe0v6mvs59bxrqo8UvJ6V9q2ph8Vg+F27+sjIai86nun8+oDbGXhIfau+dT1T+dGmZTS0e4Z0ts02wsRP2oRKy/b3YD1p/+eKyvS4Zu
+# PpX8vTit0aHu/o75NHWcSE1Y3AZNJkXjhLdGeyMmQhRRpowTZTXW6PDQMFc1OE5wW/dg/1YkndfSEZ092B/ZgsCOwf5Yx+xtA/3xaMfsk+tP1zUU4Rl1rgwP
+# hnvnU9k/lm5NX7dIzIx/KPp8mn7YeEKWDMY6utCirJaN4S3h2bH+2Vj54c/V/p5wX9fsJf39PdFw33wqSGHCXhhcHd08HO1rR/Sc1BDdy4ew6mjiWFZLf7gj
+# Ojif8lMCGra1Rwe4R9OzaOzpDw/x2I2ymmAhdYV7RGBTUqVWvalvKNrFJfhTmC39fV3pnNbwEIQ2lMJZ0b96uL27MRbt6UjJuuiQGLqrU6IEUqMMs1Cl87TB
+# NZ/yUnirhvv6whHu9tSYq4cGY1zRSYfwlgzHeqTfUjsU8hcNd7T0t4d7DhtQl9bTIrG63Ckp7MFo5+yTouFNq6Kd0UE9vJPSg3vQgtnSNyxfhwY19W1Badwf
+# yyF0PVzT4DjR9Jw7XJiey+OVvHKwf9v2pNAMD8V6Zi8eHAxvb4nFhw7DrqMJKex6tq3b9XhNHJcfT4qRBCwPx7tbwwPjMusSQynMJtZ4Q/2jEifcQ2uGhNMa
+# YOWjHdnp7HTG6uhQeh15ZJLVyRujRMs5Hk01Jr+x7bvDcR1NL8pxKtQaPxTXjBArlNBwH5LGelgcqNhE2MJrQiiGReHQOLnjrGOUN96iNB53KEqZK1c1nbCq
+# qW3d6cubli0ne9uqNQ14rlvZQB5+nt7Y1MLOxKJCAXauHtreE8V8Ke/sCXfFdfAa9EucvG2Dw32QuujiIXKvWdG84oSTVqwmtZastdiDrMX+Yy12JXg08QM7
+# kbW8BXGu5Z2IsNYj1npyrV0v/0itJ9t63uWsx35mQxMFNhyq43I3jDOz05iJSRzccPgpdMSGvzMBXOGIFEbucKRXu2zhCJobbm/HME+rrKigjIS7Fp5EQFVK
+# ANyjAXNS3NUp7rkp7nkp7mNS3DUp7trRAhplMJzhdh5n1K+jA56OjsU9PeQHNfLY1s/6nvLBaetfHeVmRhNhccoJdw5pk5GZ3HiUxKwTtmLpRj/EdOunmHWs
+# PNwX6xUlU75YXP1Yj4YodGiwHphEJCo8NMbacM9wNBlhYiIC78OjfUPl9Uy3DY0GdA2GB7pj7fHy+nDflnCcJiQCOFr56oGw1uc0KZ3PlkJ7S3h7//AQmmuC
+# tsSiW8vX4kElh7CWDfYPD0zTKcRMiNOsw0RqDQ/CyEqLmqzuVl7jh8obOmJDPF/Ixy1fFh2q78Y6QpnG14Yc0IHZ7EVPLh0elM6hgGGk8qaYvuvrWjoY3qpn
+# di+Gccnw0BCCp//dYOjvrkEMO4+VicaCAZIIScbwJMcIgpRwroz2cWTuwgQnEd8ZHhhAKCbLwEDP9iX9Q2RHq7grzBFLffJoRUtTTiJAn3A0dcTR3jRWcwz5
+# JaPpcxGOlp1gSUeGh0bTgaGjpUdaE4cY+xOMJnOyMpp1U/IMJplTK+ybLh7e+GhCzgYNi2MUh6Beu02XG5+Rrknh4Y5Yv3S8Dud2h2M8kfJGg1ajq0zynPDo
+# tk2bmBSIRDuxpqTNyAzNM1My0qk70RfRFqJMI7JF0O0ePEzWmXCujcVjkVhPbGg7OSOanaGpXgxc2hOnPONYHuvoiPYt2b62P9aO4PawLimrPYwUsGd6pQGU
+# DX97tGdJsjA7fD3k4adRm+3RLWao2zFKp3f0t68I90ZXojMg6+3d0fZNKd3gaEc7BpFId1ecMhKu5uh2mtSOtuvTOai6tOWwQIK43+Kp/GND5G9HdbEqiV3R
+# 2t8RpQmas7R/ax+MWhQNccQkoIDmp6mJrPbhQRhhQ4vb2/uHUeM8409b4sdy46IS0DrNXYndkUwhRwes1G7KRB9I+1fBLtw+6tXDlwVvW2yoJ2pqEIB/uJer
+# IALWtn0gSp4OU/c4WR0D5Es7V8xi38ru/iE95ymvYzwV4WaudJ0DeUOa3FE2h1iFO7GtCGNFd0a3wW6CTES3QaN2rEavbMKkSohV5+JU+Q92Lj6syOenhKUM
+# trdzVG6yOvmAtDXeZXo0u7M+vePzE4z0ns/uXJreXWCkNz+/s2G86ud1NvYPtkdXd/dvTalSVqcMXXJRnNBpNGNaqRDLTjHppBjyd5rQpIKfNJYz2heZiSA9
+# h92daLOMaWbniv6hWOd2U5PcTqwiaC6rNpbdLTx3MzqlxNWxM1G3zM6Vg7H+QfCXx7q60fCVw0NNfUuTkuHrXAX+kF6YUMnVmGwdwz3RjmQPJGwA3SottMxN
+# dMdorbM6Vw93oUMSw+Xp5DrzVpWcnSfFOoa4/BgGULetNdo3jI4XJbw4TZtjSemEQhfLCwIAp9Fsrk6jMLLYslzcsxWizIODfNk/qh3RCWBAP0V5efGxh4tb
+# HYblk8u+MdYuuhhMCfaKS6x1VANurd0kwkkwKcihrVrEw2ZXT0cX9C0rLISxvKAfmWCoWMzaYr1c6DiC5OyECYBBcnUOGaOR1/YAHkagm/riQ6w7ySc81g9L
+# WPOxr2egO0w57JIZxt0sVfCCZQ4DyNWVWPa6jCGxOLEaxyUX05sJl97q0xHi749jKJOidFJsqJsp+RG4NNreA8EzI5STwjEDFTiEFdcJU95bYIIwxyguqY7O
+# L1NcmKy6NhLAfS3xMSH1hOJ2ijQ2dZAH7uVRFmRywNmk82jC4oTJEkMeTvaiEO4Q7P56hcGrRTZomj3GCbnghsHBflSR29YaDceH0RBTgj+FpaXaLRxMdalI
+# wi5OOuNSrAwO9/RKbLcg/uLPET9LATqEZ0s8wRKtZmZ0trCGutv69ViLOCRHhnLhWxWN9w9DwmBk8YZwUKIkmLpVq6JDw4N9emmAd3V7uCd68qhznTSDzWId
+# ffXwQHSwXeSD4xjDk1si2ivbOBJ7PemWtsFYb2+0Q++ndFwujh1iWHEJesZwCSn2hkMMKDqiOzwqoZg+svYZ5Ur+Q/bILnBWcGXy4FjTx8Y2VEhSt2V1oyd4
+# Vy9ihSWK/aOFLsE4oEwv2wNmzNzs1lpAXEYLsNtoAXaKFnB2i8lFrli7nkRWjD0J/TTmnZyd9+fk5adZgnz80hSBujvcyZXdGevbgozJH4trpcjLb+Ngfy95
+# Rt//uWLxht4B7rdYfFmsExnHk6piYiy9l1ZFt0QxvB007TABTX2ru/U8ZQlG1q3D8Vg7O/REy43FZY3QSishB7G4Nu7cMXOYQraNA13k3BQV88CNbtCqx9kT
+# 7evCJLHzoJC3Z3Ruudkty0N+z7gLaHZP+o6DPD39fV26nzy9SzrrxRQjB5wndFJOb/1YI87Wu3SAcnnfNFahZmpmQqMGxJuuSLNl96XVoMwzHzOS+iqrd1ma
+# mpLQpHbKYF9CPXnZY7SHk93guYWyKvKzK00HSW3GaJ2cVJ5WOx7N4lGTFGO0hl/zUtSGNHpUb+Sx9xDFIRWTKS5Fpk9paXTqPqG3SQTQDarFhl26C9ilZcTb
+# y32kLa2sXiiLE/rWxPSJJ8J4vnE/crv1jGvrN4LAqp13tXqx87MzraPymZPolKVYZ/vibEJ7ZSes9duoex3KXp1We/i7+4d7Ohr62ge3D0Boe8ODm2SX7+o1
+# s9rXq3PXVrijV2v53sSWD3UyZkXSGnT1ahfkZ4zBV9B7OHvP15tm7vUm8vJiXWg3tpm9FxoDmeK5JHVT1mtUjqu3P1HleNfpCduf7H0sy74+sXeM3ZHfl279
+# mL2kvy+6VY5tR2cJOOgyVj+t0Hn2Pm5GoK/f7KFiHK+HdYuvL9Ustfo7yYMpqLuOMrH3Z4mQuYQR7cfuX4tIJjux7zbzJEN7YezCM6N/sKt8CMZnF4a6nLsE
+# eiQ6WD52Js88XDx9rsLnjlC06Myiw0QcvWFBsw4TJbGmjB5MHDa3FI0w7TBRZCK0mMP3w7ZTJnZKgVX/WLxp4v8/apC+Par+R2JNk0FKOQqs+vup4quxJoBO
+# g9lVDyGJ8CHzEWlphmDxD5W3tZhqhMYNXLWyfprJkqYeNoYWp+K/Hy5Kr+ywcdpaTu9N7EyS27aStOjDsfLkmjHqGiOC40eS3c6Mw0dcEo5jmQ93ydpSePh4
+# bd1RzOfK/yPCtKTpl9Tr08cm4b10vHzM7SOafEi01L3lkYeE9vcO9PehzvHyxBFJY7gdQ7+d5vzjcafxrBFTseLvJEqtSQMfR4iqnvV3UqSe0jRso9K/EzVp
+# y7IFPEZQEVOkgctDT87+O4HTVvaERxdTI9mOftHrXiFL5XgnMHDoxj17QJ+Z6kUQKtAxoBfSgcTZkHtgwCj5/IHBfj7UT+7OB0yEhKlkG4CRmTuQttvnKYkV
+# Y8CctfkGo52I261XHfh65V2f9KoTvn7Ywe7B6Obh2CAbuogq6b3GwTvrzFE3v0fwGa82lrNTfRyMTNnkpICm0uUJW949mLBTPdrF5saEpDPd8PcNjhqk2EYO
+# phxhZHLfsbLhI1F0w+Aw88TkaDImhz3OSyKeaF9+PGF9yCKXXMTj7ebAIj7mQMSpL0hQTvwQUyU3Ps5RCZiHnpTY4jCRM+NiliJ5jE/Y3PGEnZPFrpSzDG98
+# dEefEU854OeABtkgdEhyvUv2w2VOPpJ11rvf7PgY+ykvPp75FIjzbjX9fMQTF1NxuGdIqpd6aMRBic1kPGlrcetSTC2unu5RZ1x2GzQpnmp7yRQ6YVDbi/Y4
+# n+nY46yvHXE5x/LEMS212Driskd1mTej8A+FB2FYx9keijPlo2eED0d484eapJ9KDSVfVopTZ+oc6o7Fp1WQl2li2g7xkSG5MRLa+rWD9OLJiso5rI0ml6bH
+# JhxxDhHLK3t4oAM1Gh0Gv2bIblQ6kPI0J3Holjg03RLumRZOvBUnB3tj5BRSRRlCZZOY5plLLvb0RzaS2ziqJC2fTwnBHsnDe2RtOPq28LTUY4itlvhSBixD
+# GDJk6PKtMnT2rbzzvVWde+7SmrOKeZJBtouPLe6Ibis+urgdyjTWI5JZ1ovdFwIGMSGwriEQG/QyOcePD/fGi4/tDPfEo0cXw5gtCw/Eio+tmnd0MeSirBKJ
+# KmqqwzW1lVXzwtGKubXz2ufW1lZWz+nonHtMeN7c6nnV88KdVTVzKucg1y1QBigOiWrLq8qryzqiW4rPIff737jlg4d2f3DpI+8/85UPX3jhFzeMvP/1pz64
+# +1mypqoP7ZPVRMs6Ao7gImuy9ZCy089sUzVjsWZM+pltYqYVBKdg0igna9SZPer0jzpzRp2BUWfuqDNv1Jk/6pww6pw46iywCqWuBbN0pW0T1cSTJjoS3Nma
+# 6xSufWLHRNvEjaOJg6POI0adk3WT8hMZdk1smJgxGnxegj8wsTHBD4K/Y9R5vo7iMKVyfYRhsXc0p0sS0YYk2kbklsboBWMKM3ILCgpyCvILAgW5BRkFvgJX
+# gbsgsyCrILvAX+AocBZ4CrwFEwsmkKUU7QqpXSHascP+xgKV8/Z8/t8FWMJL/mch8LMFtpzbFxIpZT9/h/3zhY6cXcexzwnffce5cl4Snxu+t47z5HwiPi98
+# byzKyPloEft88L20JDPnrSXsy4LvkyXZOZfWw2f54bu9PifnmXqV86pwcsH5sD4vZ8dSlbN7KaeYAM4jSyfmfFd8BfC9u3RSzufiC8K3q+GInPsa2DeZS2qY
+# kvNWAzkt5Qqo5N9UhHy/0fJ+0lCo3ljGcYu4nOXFOTua2FcC391N03Keb4LHytwVmo6m7zp+hv2NJrU/9FkT+W1WVkp+4/2VIo9Lm23eB49X1nUnzlL3tSr1
+# RStZlppKyl92Afpktdpxu/2L1bPpi1XktlTIfNKQ+KtAnOvaOM6DbVW0v42HpDSZ/xzk/8zaavVR24iicirzqNQ/rwrizyt/QeNj/iTl+RL/mlKeib9JKXXw
+# /P/wF0wp93g85W/upRDOToUu2hFTnt3A5ZuUZ3+P8nzYqzx3DyrPE3HleXWb8ry/XXk+OhNh5ynPZ+dDdK8bgcR+xo9PTlbum3cq5bl5g9q5w/3hBuX5flTt
+# VJd3InlUeT7nsC9uxOPVr+LxyF483j0J2d2LxG88iMdH/4bHdQ/j8cyjeDz/GB6XPo7HE88i7nUnK+8Xz8H30smc/6XPg/fgi3h8+A3O8yWEfPFNPO7bxxnv
+# 54id5nuS827U36VcCnqVce9JcX8N9PYU92Mp7hdS3N9Ncb+e4v5ZivtXKe7PUtwHU9ze3aPu/BR3yLirQY8y7uNBF6fEOTXF3Z3iju/W3/Scu1u36+Lduu0X
+# p8S5xvBuSeE9kOJ+0rhfMuVz3B+mhL9teImwXxr6uaGePUQf3Tz6HU/i3/vgfT6Gbxm+/RZK++cf4588xl86xl89xr9ojL9ljP/kMf6OMf6BMf6zx/gvHeN/
+# 8JbR9vA//i2Y627R31HdDvrMmPj7x/hfHeP/8JbRb79IfuOM6N1b+Bswne9RJt8vbknv40LgM/Dct47pr1vJfP+l/x3J33iBd7Sh/G1aHmjLrfqbLF+iX004
+# /z8z6kDnGcrfoS29Vf//Pdi/wFD+fz9Vgy4ztNnQFkNbDV1h6ImGrjZ0g6GnGXq6oWcY6qd0+WE6iIYNmL5ayb+V5NVzgL/B3pahvyHj/9vBzVn6O7VXeTzz
+# dDv5e7cv0LlYR4h/hentKUhr3FE8lF///ztOiSH/kC7rvo3IM6T/f72sU3iQOZ95kHsb4hcZmXYafhuPhV/X9cHbif4fsTyLEA==
 # __DEX_END__
