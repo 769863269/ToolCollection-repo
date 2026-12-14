@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.7.0'
+__version__ = '2.7.1'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -2088,6 +2088,27 @@ class ScrollToMediaPlugin(BasePlugin):
                 self.unhook_method(handle)
             except Exception:
                 pass
+
+    def _fp_mode(self):
+        # 0=关闭 1=仅菜单 2=全面替换；旧键 fwd_pro/replace_forward 自动迁移
+        try:
+            raw = self.get_setting('forward_mode', None)
+        except Exception:
+            raw = None
+        if raw is None:
+            try:
+                if bool(self.get_setting('replace_forward', False)):
+                    return 2
+                if bool(self.get_setting('fwd_pro', False)):
+                    return 1
+            except Exception:
+                pass
+            return 0
+        try:
+            m = int(raw)
+        except Exception:
+            m = 0
+        return m if 0 <= m <= 2 else 0
 
     def _fp_on(self):
         return self._fp_mode() >= 1
