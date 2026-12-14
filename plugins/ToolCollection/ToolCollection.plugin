@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.7.1'
+__version__ = '2.7.2'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -83,10 +83,6 @@ def _field(obj, name, cname=None):
         return None
 
 
-def _fieldc(cname, obj, name):
-    return _field(obj, name, cname)
-
-
 def _set_field(obj, name, value):
     if obj is None:
         return False
@@ -157,6 +153,20 @@ class Dex:
             pass
         self.loaded = False
 
+    def _raise_cause(self, exc):
+        cause = None
+        try:
+            cause = exc.getCause()
+        except Exception:
+            pass
+        if cause is not None:
+            try:
+                message = cause.getMessage()
+            except Exception:
+                message = None
+            raise RuntimeError(str(message or cause))
+        raise
+
     def _invoke(self, method_name):
         if self.clazz is None:
             raise RuntimeError('embedded dex class is not loaded')
@@ -167,18 +177,7 @@ class Dex:
             try:
                 return method.invoke(None)
             except Exception as exc:
-                cause = None
-                try:
-                    cause = exc.getCause()
-                except Exception:
-                    pass
-                if cause is not None:
-                    try:
-                        message = cause.getMessage()
-                    except Exception:
-                        message = None
-                    raise RuntimeError(str(message or cause))
-                raise
+                self._raise_cause(exc)
         raise RuntimeError(f'core method not found: {method_name}')
 
     def _invoke_bool1(self, method_name, v1):
@@ -195,18 +194,7 @@ class Dex:
                 method.invoke(None, [bool(v1)])
                 return
             except Exception as exc:
-                cause = None
-                try:
-                    cause = exc.getCause()
-                except Exception:
-                    pass
-                if cause is not None:
-                    try:
-                        message = cause.getMessage()
-                    except Exception:
-                        message = None
-                    raise RuntimeError(str(message or cause))
-                raise
+                self._raise_cause(exc)
         raise RuntimeError(f'core method not found: {method_name}')
 
     def _invoke_bool6(self, method_name, v1, v2, v3, v4, v5, v6):
@@ -223,18 +211,7 @@ class Dex:
                 method.invoke(None, [bool(v1), bool(v2), bool(v3), bool(v4), bool(v5), bool(v6)])
                 return
             except Exception as exc:
-                cause = None
-                try:
-                    cause = exc.getCause()
-                except Exception:
-                    pass
-                if cause is not None:
-                    try:
-                        message = cause.getMessage()
-                    except Exception:
-                        message = None
-                    raise RuntimeError(str(message or cause))
-                raise
+                self._raise_cause(exc)
         raise RuntimeError(f'core method not found: {method_name}')
 
     def _read_payload(self):
@@ -2113,6 +2090,30 @@ class ScrollToMediaPlugin(BasePlugin):
     def _fp_on(self):
         return self._fp_mode() >= 1
 
+    def _fp_hook_scan(self, cls, sink):
+        for m in cls.getDeclaredMethods():
+            nm = str(m.getName())
+            try:
+                n = len(m.getParameterTypes())
+            except Exception:
+                continue
+            hk = None
+            if (nm == 'sendInternal' or nm.startswith('lambda$sendInternal')) and n >= 1:
+                hk = _FpSendHook(self)
+            elif nm in ('dismiss', 'dismissInternal') and n == 0:
+                hk = _FpDismissHook(self)
+            elif nm == 'updateSelectedCount' and n == 1:
+                hk = _FpAttachHook(self)
+            if hk is None:
+                continue
+            try:
+                m.setAccessible(True)
+            except Exception:
+                pass
+            h = self.hook_method(m, hk)
+            if h is not None:
+                sink.append(h)
+
     def _fp_probe_alerts(self):
         out = []
         try:
@@ -2122,28 +2123,7 @@ class ScrollToMediaPlugin(BasePlugin):
             return out
         try:
             self.log('[INFO] 检测到 MessageForwardAlert，尝试挂接')
-            for m in cls.getDeclaredMethods():
-                nm = str(m.getName())
-                try:
-                    n = len(m.getParameterTypes())
-                except Exception:
-                    continue
-                hk = None
-                if (nm == 'sendInternal' or nm.startswith('lambda$sendInternal')) and n >= 1:
-                    hk = _FpSendHook(self)
-                elif nm in ('dismiss', 'dismissInternal') and n == 0:
-                    hk = _FpDismissHook(self)
-                elif nm == 'updateSelectedCount' and n == 1:
-                    hk = _FpAttachHook(self)
-                if hk is None:
-                    continue
-                try:
-                    m.setAccessible(True)
-                except Exception:
-                    pass
-                h = self.hook_method(m, hk)
-                if h is not None:
-                    out.append(h)
+            self._fp_hook_scan(cls, out)
         except Exception:
             self._crit('fp_mfa')
         return out
@@ -2170,30 +2150,7 @@ class ScrollToMediaPlugin(BasePlugin):
             self._crit('fp_hook')
             return
         try:
-            for m in sa.getDeclaredMethods():
-                nm = str(m.getName())
-                try:
-                    n = len(m.getParameterTypes())
-                except Exception:
-                    continue
-                hk = None
-                if (nm == 'sendInternal' or nm.startswith('lambda$sendInternal')) and n >= 1:
-                    hk = _FpSendHook(self)
-                elif nm == 'dismiss' and n == 0:
-                    hk = _FpDismissHook(self)
-                elif nm == 'updateSelectedCount' and n == 1:
-                    hk = _FpAttachHook(self)
-                elif nm == 'dismissInternal' and n == 0:
-                    hk = _FpDismissHook(self)
-                if hk is None:
-                    continue
-                try:
-                    m.setAccessible(True)
-                except Exception:
-                    pass
-                h = self.hook_method(m, hk)
-                if h is not None:
-                    self._fp_hooks.append(h)
+            self._fp_hook_scan(sa, self._fp_hooks)
         except Exception:
             self._crit('fp_sa')
         try:
@@ -2522,6 +2479,12 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             return True
 
+    def _fp_menu_put(self, icons, items, options, rid, pos, oid, label):
+        from java.lang import Integer
+        icons.add(pos, Integer(rid))
+        options.add(pos, Integer(oid))
+        items.add(pos, label)
+
     def _fp_menu_seed(self, chat, mo, icons, items, options):
         if chat is None or not self._fp_on():
             return
@@ -2534,7 +2497,6 @@ class ScrollToMediaPlugin(BasePlugin):
         self._fp_menu_mo_ts = time.time()
         self._fp_fwd_opt = -1
         try:
-            from java.lang import Integer
             rid = 0
             try:
                 rid = int(self._fp_icon_res_ctx(chat.getParentActivity()))
@@ -2544,21 +2506,15 @@ class ScrollToMediaPlugin(BasePlugin):
             nqlbl = self._fp_nq_label()
             nlbl = self._fp_native_label()
             if not self._fp_replace_forward() and not self._fp_menu_has(items, lbl):
-                icons.add(0, Integer(rid))
-                options.add(0, Integer(FP_OPTION_ID))
-                items.add(0, lbl)
+                self._fp_menu_put(icons, items, options, rid, 0, FP_OPTION_ID, lbl)
             if not self._fp_menu_has(items, nlbl):
-                icons.add(0, Integer(rid))
-                options.add(0, Integer(FP_NATIVE_ID))
-                items.add(0, nlbl)
+                self._fp_menu_put(icons, items, options, rid, 0, FP_NATIVE_ID, nlbl)
             if not self._fp_menu_has(items, nqlbl):
                 pos = self._fp_menu_index(items, nlbl)
                 if pos < 0:
                     pos = self._fp_menu_index(items, lbl)
                 pos = 0 if pos < 0 else pos + 1
-                icons.add(pos, Integer(rid))
-                options.add(pos, Integer(FP_NOQUOTE_ID))
-                items.add(pos, nqlbl)
+                self._fp_menu_put(icons, items, options, rid, pos, FP_NOQUOTE_ID, nqlbl)
         except Exception:
             self._crit('fp_seed')
 
@@ -2598,7 +2554,6 @@ class ScrollToMediaPlugin(BasePlugin):
         nqlbl = self._fp_nq_label()
         nlbl = self._fp_native_label()
         try:
-            from java.lang import Integer
             rid = 0
             ctx = None
             try:
@@ -2631,21 +2586,15 @@ class ScrollToMediaPlugin(BasePlugin):
                 self._crit('fp_icons_nil')
                 return
             if want_enh and not self._fp_menu_has(items, lbl):
-                icons.add(0, Integer(rid))
-                options.add(0, Integer(FP_OPTION_ID))
-                items.add(0, lbl)
+                self._fp_menu_put(icons, items, options, rid, 0, FP_OPTION_ID, lbl)
             if not self._fp_menu_has(items, nlbl):
-                icons.add(0, Integer(rid))
-                options.add(0, Integer(FP_NATIVE_ID))
-                items.add(0, nlbl)
+                self._fp_menu_put(icons, items, options, rid, 0, FP_NATIVE_ID, nlbl)
             if not self._fp_menu_has(items, nqlbl):
                 pos = self._fp_menu_index(items, nlbl)
                 if pos < 0:
                     pos = self._fp_menu_index(items, lbl)
                 pos = 0 if pos < 0 else pos + 1
-                icons.add(pos, Integer(rid))
-                options.add(pos, Integer(FP_NOQUOTE_ID))
-                items.add(pos, nqlbl)
+                self._fp_menu_put(icons, items, options, rid, pos, FP_NOQUOTE_ID, nqlbl)
         except Exception:
             self._crit('fp_add')
             return
@@ -6459,39 +6408,6 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             return 0
 
-    def _jf_user_uid(self, v):
-        if v is None:
-            return None
-        try:
-            cls = v.getClass()
-        except Exception:
-            return None
-        for _ in range(6):
-            if cls is None:
-                break
-            try:
-                if str(cls.getName()) == 'org.telegram.tgnet.TLRPC$User':
-                    return int(v.id)
-            except Exception:
-                return None
-            try:
-                cls = cls.getSuperclass()
-            except Exception:
-                break
-        return None
-
-    def _jf_did(self, chat_id, account):
-        try:
-            from org.telegram.messenger import MessagesController
-            mc = MessagesController.getInstance(account)
-            if mc.getChat(chat_id) is not None:
-                return -abs(chat_id)
-            if mc.getUser(chat_id) is not None:
-                return abs(chat_id)
-        except Exception:
-            pass
-        return -abs(chat_id) if chat_id > 0 else chat_id
-
     def _jf_err(self, tag):
         try:
             import traceback
@@ -7033,36 +6949,33 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             return None
 
-    def _jf_has(self, arr, did):
+    def _jf_idx(self, arr, did):
         if arr is None:
-            return False
+            return -1
         try:
             n = int(arr.size())
         except Exception:
-            return False
+            return -1
         for i in range(n):
             try:
                 if self._jf_val(arr.get(i)) == did:
-                    return True
+                    return i
             except Exception:
                 continue
-        return False
+        return -1
+
+    def _jf_has(self, arr, did):
+        return self._jf_idx(arr, did) >= 0
 
     def _jf_drop(self, arr, did):
-        if arr is None:
+        i = self._jf_idx(arr, did)
+        if i < 0:
             return False
         try:
-            n = int(arr.size())
+            arr.remove(i)
+            return True
         except Exception:
             return False
-        for i in range(n):
-            try:
-                if self._jf_val(arr.get(i)) == did:
-                    arr.remove(i)
-                    return True
-            except Exception:
-                continue
-        return False
 
     def _jf_select(self, filt, param):
         st = getattr(self, '_jf_state', None)
@@ -7467,15 +7380,20 @@ class ScrollToMediaPlugin(BasePlugin):
 
     def _jf_excluded(self, filt, did, account, fl):
         try:
-            from java import jlong
             from org.telegram.messenger import MessagesController
             mc = MessagesController.getInstance(account)
         except Exception:
             return False
         m = self._jf_mask()
-        if fl & m['EXCLUDE_ARCHIVED']:
+        # 归档/已读两个判断都要 dialog，只取一次（原实现重复 getDialog）
+        d = None
+        if fl & (m['EXCLUDE_ARCHIVED'] | m['EXCLUDE_READ']):
             try:
                 d = mc.getDialog(jlong(did))
+            except Exception:
+                d = None
+        if fl & m['EXCLUDE_ARCHIVED']:
+            try:
                 if d is not None and int(_field(d, 'folder_id')) == 1:
                     return True
             except Exception:
@@ -7488,7 +7406,6 @@ class ScrollToMediaPlugin(BasePlugin):
                 pass
         if fl & m['EXCLUDE_READ']:
             try:
-                d = mc.getDialog(jlong(did))
                 if d is not None:
                     n = int(mc.getDialogUnreadCount(d))
                     if n == 0 and not bool(_field(d, 'unread_mark')) and int(_field(d, 'unread_mentions_count') or 0) == 0:
@@ -8407,44 +8324,7 @@ class ScrollToMediaPlugin(BasePlugin):
         if getattr(self, '_vq_mode_last', None) != mode:
             self._vq_mode_last = mode
             self._vq_doc_cache = {}
-            self._vq_dirty = 1
         return mode
-
-    def _vq_draw_fix(self, cell):
-        if not getattr(self, '_vq_dirty', 0):
-            return
-        try:
-            mo = _field(cell, 'currentMessageObject')
-            if mo is None:
-                return
-        except Exception:
-            return
-        try:
-            if self._vq_mode() <= 0:
-                if _field(mo, 'highestQuality') is None:
-                    return
-                _set_field(mo, 'highestQuality', None)
-                orig = mo.getDocument()
-                if orig is not None and _set_field(cell, 'documentAttach', orig):
-                    cell.postInvalidate()
-                return
-            cur = _field(cell, 'documentAttach')
-            if cur is None:
-                return
-            res = self._vq_resolve(mo)
-            if res is None:
-                return
-            odoc, ouri = res
-            if int(cur.size) == int(odoc.size):
-                return
-            if not _set_field(cell, 'documentAttach', odoc):
-                return
-            if ouri is not None:
-                _set_field(mo, 'highestQuality', ouri)
-            cell.postInvalidate()
-            self.log('[VQ] fix mid=%d %d->%d' % (int(mo.getId()), int(cur.size), int(odoc.size)))
-        except Exception:
-            pass
 
     def _vq_apply(self):
         self._vq_migrate()
