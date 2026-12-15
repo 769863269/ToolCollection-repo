@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.7.5'
+__version__ = '2.7.6'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -6077,6 +6077,12 @@ class ScrollToMediaPlugin(BasePlugin):
                 if guarded:
                     self._jf_put(sheet, 'ignoreLayout', bool(ignore))
             self.log('[JF] select fid=%d on=%d' % (fid, 1 if value else 0))
+            try:
+                ad = selection.get('adapter')
+                if ad is not None:
+                    ad.notifyDataSetChanged()
+            except Exception:
+                pass
             return True
         except Exception:
             self._jf_err('click-state')
@@ -6084,64 +6090,35 @@ class ScrollToMediaPlugin(BasePlugin):
 
     def _jf_mutex(self, selection, fid, value):
         # 归档(1) ⇄ 所有聊天(JF_ALL_ID) 互斥：勾一个自动取消另一个
+        changed = False
         try:
             if value is not True or fid not in (1, JF_ALL_ID):
-                return
+                return False
             other = JF_ALL_ID if fid == 1 else 1
             if other not in selection.get('values', {}):
-                return
+                return False
             if not selection['values'].get(other):
-                return
+                return False
             selection['values'][other] = False
             selection.setdefault('touched', set()).add(other)
-            ad = selection.get('adapter')
-            if ad is None:
-                return
-            n = int(ad.getItemCount())
-            for i in range(n):
-                try:
-                    f = ad.getItem(i)
-                    ofid = int(self._jf_get(f, 'id') or 0)
-                    if ofid != other:
-                        continue
-                    sheet = selection.get('sheet')
-                    rv = None
-                    try:
-                        root = sheet.getWindow().getDecorView()
-                        rv = self._fp_find_named(root, 'RecyclerListView', 14)
-                    except Exception:
-                        rv = None
-                    if rv is None:
-                        continue
-                    try:
-                        lm = rv.getLayoutManager()
-                    except Exception:
-                        lm = None
-                    if lm is None:
-                        continue
-                    try:
-                        holder = lm.findViewByPosition(i)
-                    except Exception:
-                        holder = None
-                    if holder is None:
-                        continue
-                    cell = self._jf_get(holder, 'itemView')
-                    if cell is None:
-                        cell = getattr(holder, 'itemView', None)
-                    if cell is None:
-                        continue
-                    try:
-                        cell.setChecked(False)
-                    except Exception:
-                        try:
-                            from java import jboolean
-                            cell.setChecked(jboolean(False))
-                        except Exception:
-                            pass
-                except Exception:
-                    continue
+            changed = True
+            sheet = selection.get('sheet')
+            ignore = None
+            if sheet is not None:
+                ignore = self._jf_get(sheet, 'ignoreLayout')
+                self._jf_put(sheet, 'ignoreLayout', True)
+            try:
+                ad = selection.get('adapter')
+                if ad is not None:
+                    ad.notifyDataSetChanged()
+            except Exception:
+                pass
+            finally:
+                if sheet is not None and ignore is not None:
+                    self._jf_put(sheet, 'ignoreLayout', bool(ignore))
         except Exception:
             self._jf_err('mutex')
+        return changed
 
     def _jf_bind_ensure(self):
         if getattr(self, '_jf_bind_hooked', False):
@@ -6832,7 +6809,7 @@ class ScrollToMediaPlugin(BasePlugin):
             return
         try:
             for m in cls.getDeclaredMethods():
-                if str(m.getName()) != 'dismiss':
+                if str(m.getName()) != 'dismissInternal':
                     continue
                 try:
                     m.setAccessible(True)
@@ -6866,12 +6843,13 @@ class ScrollToMediaPlugin(BasePlugin):
             return
         try:
             from org.telegram.messenger import AndroidUtilities
-            AndroidUtilities.runOnUIThread(
-                _JfRunner(self, lambda: self._jf_btn_install(sheet)), 350)
+            for wait in (400, 1200, 2500, 4500):
+                AndroidUtilities.runOnUIThread(
+                    _JfRunner(self, lambda w=wait: self._jf_btn_install(sheet, w)), wait)
         except Exception:
             pass
 
-    def _jf_btn_install(self, sheet):
+    def _jf_btn_install(self, sheet, wait=0):
         if sheet is None or getattr(self, '_unloaded', False):
             return
         selection = getattr(self, '_jf_selection', None)
@@ -6894,6 +6872,7 @@ class ScrollToMediaPlugin(BasePlugin):
             rv = self._fp_find_named(root, 'RecyclerListView', 14)
             if rv is None:
                 self._crit('jf_btn_rv')
+                self.log('[JF] btn miss wait=%d no-RecyclerListView' % wait)
                 return
             host = rv.getParent()
             if host is None:
