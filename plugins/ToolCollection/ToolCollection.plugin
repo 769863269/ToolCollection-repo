@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.8.1'
+__version__ = '2.8.2'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -6197,9 +6197,22 @@ class ScrollToMediaPlugin(BasePlugin):
                     items.append((int(did), fid, None, bool(value)))
             if not items:
                 return
+            if fid == 1:
+                summary = ('已归档 %d 个会话' if value else '已取消归档 %d 个会话') % len(items)
+                if len(items) == 1:
+                    summary = '已归档 1 个会话' if value else '已取消归档 1 个会话'
+            elif fid == JF_ALL_ID:
+                summary = '已移至「所有聊天」（不归类）'
+            else:
+                name = str(self._jf_get(filt, 'name') or '文件夹')
+                if len(items) == 1:
+                    summary = ('已加入「%s」' if value else '已移出「%s」') % name
+                else:
+                    summary = ('已加入「%s」×%d' if value else '已移出「%s」×%d') % (name, len(items))
             batch = {'items': items, 'index': 0, 'active': False,
                      'did': int(dids[0]), 'account': int(selection['account']),
-                     'frag': selection.get('frag'), 'all_dids': list(dids)}
+                     'frag': selection.get('frag'), 'all_dids': list(dids),
+                     'quiet': True, 'summary': summary}
             self.log('[JF] live fid=%d on=%d n=%d' % (fid, 1 if value else 0, len(items)))
             if getattr(self, '_jf_batch', None) is None:
                 self._jf_batch = batch
@@ -6233,6 +6246,8 @@ class ScrollToMediaPlugin(BasePlugin):
             queue = getattr(self, '_jf_batches', None) or []
             self._jf_batch = queue.pop(0) if queue else None
             self.log('[JF] batch done')
+            if batch.get('quiet'):
+                self._jf_batch_summary(batch)
             if self._jf_batch is not None:
                 self._jf_batch_next()
             return
@@ -6243,7 +6258,8 @@ class ScrollToMediaPlugin(BasePlugin):
         frag = batch.get('frag')
         if fid == JF_ALL_ID:
             if want:
-                self._jf_clear_all(list(batch.get('all_dids') or [did]), account, frag)
+                self._jf_clear_all(list(batch.get('all_dids') or [did]), account, frag,
+                                   quiet=bool(batch.get('quiet')))
             self._jf_batch_advance(batch)
             return
         if fid == 1:
@@ -6259,12 +6275,31 @@ class ScrollToMediaPlugin(BasePlugin):
             self._jf_unpick(did, filt, account, frag, batch=batch)
 
     def _jf_enqueue_notice(self, did, filt, account, added, batch=None):
+        # quiet 批次：不弹单条 undo 提示，改为整批完成后弹一条汇总
+        if batch is not None and batch.get('quiet'):
+            batch.setdefault('notice_count', 0)
+            batch['notice_count'] = int(batch.get('notice_count', 0)) + 1
+            if int(batch.get('index', 0)) >= len(batch.get('items', [])):
+                self._jf_batch_summary(batch)
+            return
         queue = getattr(self, '_jf_notice_queue', None)
         if queue is None:
             queue = []
             self._jf_notice_queue = queue
         queue.append((int(did), filt, int(account), bool(added), batch))
         self._jf_notice_next()
+
+    def _jf_batch_summary(self, batch):
+        try:
+            if batch.get('summarized'):
+                return
+            batch['summarized'] = True
+            text = batch.get('summary')
+            if text:
+                self._fp_toast(text)
+            self.log('[JF] batch summary: %s' % text)
+        except Exception:
+            self._jf_err('batchsummary')
 
     def _jf_notice_next(self):
         if getattr(self, '_unloaded', False) or getattr(self, '_jf_notice_running', False):
@@ -7110,7 +7145,7 @@ class ScrollToMediaPlugin(BasePlugin):
                 pass
             self._jf_post(lambda: self._jf_apply(did, filt, account, frag), frag)
 
-    def _jf_clear_all(self, dids, account, frag):
+    def _jf_clear_all(self, dids, account, frag, quiet=False):
         if isinstance(dids, (list, tuple)):
             targets = [int(d) for d in dids if int(d)]
         else:
@@ -7151,8 +7186,9 @@ class ScrollToMediaPlugin(BasePlugin):
             except Exception:
                 pass
         self._jf_reload(account)
-        self._fp_toast('已移至「所有聊天」（不归类）')
-        self.log('[JF] clear-all dids=%d ops=%d' % (len(targets), k))
+        if not quiet:
+            self._fp_toast('已移至「所有聊天」（不归类）')
+        self.log('[JF] clear-all dids=%d ops=%d quiet=%d' % (len(targets), k, 1 if quiet else 0))
 
     def _jf_post(self, fn, frag=None, delay=250):
         epoch = getattr(self, '_jf_epoch', 0)
