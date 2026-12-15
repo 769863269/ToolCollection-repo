@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.7.2'
+__version__ = '2.7.5'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -273,8 +273,14 @@ class _FpRxObserver(_FP_RX_DELEGATE_BASE):
             if pl is None or getattr(pl, '_unloaded', False):
                 return
             from org.telegram.messenger import NotificationCenter
+            ok = False
             try:
-                if int(id) != int(NotificationCenter.messageSendError):
+                nid = int(id)
+                if nid == int(NotificationCenter.messageSendError):
+                    ok = False
+                elif nid == int(NotificationCenter.messageReceivedByServer):
+                    ok = True
+                else:
                     return
             except Exception:
                 return
@@ -286,12 +292,15 @@ class _FpRxObserver(_FP_RX_DELEGATE_BASE):
             did = pl._fp_rx_did_from_payload(obj)
             if did is None:
                 return
-            pl._fp_rx_hit(int(account), int(did))
+            if ok:
+                pl._fp_rx_ok_hit(int(account), int(did))
+            else:
+                pl._fp_rx_hit(int(account), int(did))
         except Exception:
             pass
 
 JF_VERBOSE = False
-# 「所有文件夹（不归类）」哨兵 folder id：避开真实文件夹(>=1)、归档(1)、隐式 all(0)、新建(None/<=0)
+# 「所有聊天（不归类）」哨兵 folder id：避开真实文件夹(>=1)、归档(1)、隐式 all(0)、新建(None/<=0)
 JF_ALL_ID = -100
 JF_OVL_FIX = True
 
@@ -633,12 +642,19 @@ class _JfWrapDelegate(_JF_DELEGATE_BASE):
     def didSelectFilter(self, filt, param):
         try:
             sel = getattr(self.plugin, '_jf_selection', None)
-            if (self.plugin._jf_multi_select() and sel is not None and
-                    self.sheet == sel.get('sheet')):
+            if sel is not None and self.sheet == sel.get('sheet'):
                 fid = int(self.plugin._jf_get(filt, 'id') or 0)
                 if fid in sel.get('values', {}):
-                    sel['values'][fid] = self.plugin._jf_bool(param)
+                    value = not bool(sel['values'][fid])
+                    sel['values'][fid] = value
                     sel.setdefault('touched', set()).add(fid)
+                    self.plugin._jf_mutex(sel, fid, value)
+                    try:
+                        ad = sel.get('adapter')
+                        if ad is not None:
+                            ad.notifyDataSetChanged()
+                    except Exception:
+                        pass
                     param.setResult(None)
                     return
         except Exception:
@@ -700,17 +716,6 @@ class _JfDismissHook(MethodHook):
     def after_hooked_method(self, param):
         try:
             self.plugin._jf_after_dismiss(param.thisObject)
-        except Exception:
-            pass
-
-class _JfCellHook(MethodHook):
-
-    def __init__(self, plugin):
-        self.plugin = plugin
-
-    def after_hooked_method(self, param):
-        try:
-            self.plugin._jf_cell_check(param.thisObject)
         except Exception:
             pass
 
@@ -813,6 +818,21 @@ class _FpDismissHook(MethodHook):
     def before_hooked_method(self, param):
         try:
             self.plugin._fp_detach(param.thisObject)
+        except Exception:
+            pass
+
+
+class _JfBtnClick(_FP_CLICK_BASE):
+
+    def __init__(self, plugin, sheet, confirm):
+        super().__init__()
+        self.plugin = plugin
+        self.sheet = sheet
+        self.confirm = bool(confirm)
+
+    def onClick(self, v):
+        try:
+            self.plugin._jf_btn_pick(self.sheet, self.confirm)
         except Exception:
             pass
 
@@ -1568,6 +1588,18 @@ class ScrollToMediaPlugin(BasePlugin):
             state['error_shown'] = True
             self._fp_toast('相邻媒体加载未完成，当前图片已保留')
 
+    def _pw_next_frame(self, viewer, callback):
+        # 分帧调度：优先挂到下一动画帧，避免与相册滑动动画抢主线程
+        try:
+            container = _field(viewer, 'containerView')
+            if container is not None and bool(container.isAttachedToWindow()):
+                container.postOnAnimation(_JfRunner(self, callback))
+                return
+        except Exception:
+            pass
+        from android_utils import run_on_ui_thread
+        run_on_ui_thread(callback, 16)
+
     def _pw_result(self, state, side, token, response, error):
         if self._pw_live() is not state or state['window'].pending.get(side) is not token:
             return
@@ -1582,11 +1614,54 @@ class ScrollToMediaPlugin(BasePlugin):
             elif error is not None or response is None:
                 self._pw_retry(state, side)
             return
-        viewer = state['viewer']()
-        if int(_field(viewer, 'animationInProgress') or 0) or _field(viewer, 'imageMoveAnimation') is not None or bool(_field(viewer, 'moving')) or bool(_field(viewer, 'zooming')) or bool(_field(viewer, 'draggingDown')) or int(_field(viewer, 'switchingToIndex') or 0) != int(_field(viewer, 'currentIndex') or 0):
-            from android_utils import run_on_ui_thread
-            run_on_ui_thread(lambda: self._pw_result(state, side, token, response, error), 100)
+        token['work'] = (response, None)
+        if not state.get('frame_pending'):
+            self._pw_drain(state, True)
+
+    def _pw_drain(self, state, checked=False):
+        # 分帧调度：动画/缩放期间不应用结果，逐帧重试，最多 3 帧后退避
+        state['frame_pending'] = False
+        window = state['window']
+        pending = window.pending
+        ready = [side for side, token in pending.items() if 'work' in token]
+        if not ready or (not checked and self._pw_live() is not state):
             return
+        viewer = state['viewer']()
+        state['frame_pending'] = True
+        def resume():
+            self._pw_drain(state)
+        animating = int(_field(viewer, 'animationInProgress') or 0) != 0
+        if animating or _field(viewer, 'imageMoveAnimation') is not None or bool(_field(viewer, 'moving')) or bool(_field(viewer, 'zooming')) or bool(_field(viewer, 'draggingDown')) or int(_field(viewer, 'switchingToIndex') or 0) != int(_field(viewer, 'currentIndex') or 0):
+            if animating and state.get('animation_frames', 0) < 3:
+                state['animation_frames'] = state.get('animation_frames', 0) + 1
+                self._pw_next_frame(viewer, resume)
+            else:
+                from android_utils import run_on_ui_thread
+                run_on_ui_thread(resume, 40 if animating else 100)
+            return
+        state.pop('animation_frames', None)
+        if len(ready) == 2:
+            if state.get('last_side') == ready[0]:
+                ready.reverse()
+            if pending[ready[0]].get('previewed') and not pending[ready[1]].get('previewed') and state.get('repeat') != ready[1]:
+                ready.reverse()
+        side = ready[0]
+        token = pending[side]
+        state['repeat'] = side if state.get('last_side') == side else None
+        state['last_side'] = side
+        try:
+            work = token.pop('work')
+            self._pw_apply_result(state, side, token, work[0])
+        finally:
+            pending = window.pending
+            if self._pw_state is state and (any('work' in t for t in pending.values()) or any(s != side for s in pending)):
+                self._pw_next_frame(viewer, resume)
+            else:
+                state['frame_pending'] = False
+
+    def _pw_apply_result(self, state, side, token, response):
+        # 原 _pw_result 的应用段：合并响应行并刷新查看器
+        viewer = state['viewer']()
         window = state['window']
         snapshot = (window.rows, dict(window.cursor), dict(window.done), dict(window.errors), dict(window.pending), list(window.cancelled))
         try:
@@ -3647,6 +3722,10 @@ class ScrollToMediaPlugin(BasePlugin):
             nc = NotificationCenter.getInstance(acc)
             observer = _FpRxObserver(self)
             nc.addObserver(observer, NotificationCenter.messageSendError)
+            try:
+                nc.addObserver(observer, NotificationCenter.messageReceivedByServer)
+            except Exception:
+                pass
             self._fp_rx_observers[acc] = (nc, observer)
             return True
         except Exception:
@@ -3661,6 +3740,10 @@ class ScrollToMediaPlugin(BasePlugin):
             try:
                 from org.telegram.messenger import NotificationCenter
                 nc.removeObserver(observer, NotificationCenter.messageSendError)
+                try:
+                    nc.removeObserver(observer, NotificationCenter.messageReceivedByServer)
+                except Exception:
+                    pass
             except Exception:
                 pass
         except Exception:
@@ -3685,7 +3768,8 @@ class ScrollToMediaPlugin(BasePlugin):
             self._fp_rx_seq = int(getattr(self, '_fp_rx_seq', 0) or 0) + 1
             bid = self._fp_rx_seq
             self._fp_rx_batches[bid] = {
-                'acc': acc, 'dids': keys, 'fail': set(),
+                'acc': acc, 'dids': keys, 'fail': set(), 'ok': set(),
+                'total': len(keys),
             }
             try:
                 from org.telegram.messenger import AndroidUtilities
@@ -3717,6 +3801,24 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             pass
 
+    def _fp_rx_ok_hit(self, acc, didkey):
+        # messageReceivedByServer 成功回执：按 did 归入对应批次。
+        try:
+            self._fp_rx_state()
+            k = self._fp_rx_key(didkey)
+            if k is None:
+                return
+            for bid, batch in list(self._fp_rx_batches.items()):
+                try:
+                    if int(batch.get('acc', -1)) != int(acc):
+                        continue
+                    if k in batch.get('dids', ()):
+                        batch.setdefault('ok', set()).add(k)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     def _fp_rx_close(self, bid):
         try:
             if getattr(self, '_unloaded', False):
@@ -3726,7 +3828,14 @@ class ScrollToMediaPlugin(BasePlugin):
             if not batch:
                 return
             m = len(batch.get('fail') or ())
-            if m > 0:
+            okm = len(batch.get('ok') or ())
+            if m > 0 and okm > 0:
+                try:
+                    self._fp_toast('回执：成功 %d / 失败 %d（共 %d 个对话）'
+                                   % (okm, m, int(batch.get('total') or okm + m)))
+                except Exception:
+                    pass
+            elif m > 0:
                 try:
                     self._fp_toast('有 %d 个对话发送失败（服务端拒绝）' % int(m))
                 except Exception:
@@ -4911,6 +5020,21 @@ class ScrollToMediaPlugin(BasePlugin):
                 pass
             self._fp_done_tip(self._fp_send_count(alert))
             return False
+        # 防重复提交：附件批量下载未完成时拦截再次点击
+        db = st.get('download_batch')
+        if db is not None and not db.get('done'):
+            self._fp_toast('附件正在准备，请勿重复发送')
+            return True
+        # 防重复提交：这些目标此前已尝试提交过，拦截
+        try:
+            _acc = self._fp_acc_of(alert)
+            attempted = st.get('attempted')
+            _tgt = self._fp_dids(alert) or []
+            if attempted and any((int(_acc), int(d)) in attempted for d in _tgt):
+                self._fp_toast('部分目标已尝试提交，请核对并取消勾选这些目标，避免重复发送')
+                return True
+        except Exception:
+            pass
         acc0 = self._fp_acc_of(alert)
         try:
             msgs = _field(alert, 'sendingMessageObjects')
@@ -5021,6 +5145,15 @@ class ScrollToMediaPlugin(BasePlugin):
                                         bool(with_sound), bool(hide_cap)):
                 self._fp_toast('相册转发未开始，请稍后重试')
                 return False
+            try:
+                st2 = self._fp_state(alert)
+                if st2 is not None:
+                    attempted = st2.setdefault('attempted', set())
+                    acc2 = int(acc)
+                    for d in dids:
+                        attempted.add((acc2, int(d)))
+            except Exception:
+                pass
             return True
         if kind is not None and nf:
             if path is not None:
@@ -5039,6 +5172,15 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             sent = False
         if sent:
+            try:
+                st2 = self._fp_state(alert)
+                if st2 is not None:
+                    attempted = st2.setdefault('attempted', set())
+                    acc2 = int(acc)
+                    for d in dids:
+                        attempted.add((acc2, int(d)))
+            except Exception:
+                pass
             self._fp_done_tip(sent)
             _rx_fail = int(getattr(self, '_fp_send_fail', 0) or 0)
             if _rx_fail:
@@ -5309,6 +5451,12 @@ class ScrollToMediaPlugin(BasePlugin):
         if not self._fp_alive():
             return
         if n == 0:
+            try:
+                st = self._fp_state(alert)
+                if st is not None:
+                    st['download_batch'] = {'done': False}
+            except Exception:
+                pass
             self._fp_dl(mo, media, acc, kind)
             self._fp_toast('该内容禁止转发，正在下载后发送')
             try:
@@ -5317,11 +5465,23 @@ class ScrollToMediaPlugin(BasePlugin):
                 pass
         p = self._fp_path_of(mo, media, acc)
         if p:
+            try:
+                st = self._fp_state(alert)
+                if st is not None:
+                    st.pop('download_batch', None)
+            except Exception:
+                pass
             sent = self._fp_upload_single(mo, p, dids, acc, with_sound, caption, ents)
             if sent:
                 self._fp_done_tip(sent)
             return
         if n >= 150:
+            try:
+                st = self._fp_state(alert)
+                if st is not None:
+                    st.pop('download_batch', None)
+            except Exception:
+                pass
             self._fp_toast('文件下载超时，未能发送')
             return
         try:
@@ -5341,6 +5501,12 @@ class ScrollToMediaPlugin(BasePlugin):
         try:
             self._fp_toast('相册需先下载，完成后自动发送')
             alert.dismiss()
+        except Exception:
+            pass
+        try:
+            st = self._fp_state(alert)
+            if st is not None:
+                st['download_batch'] = {'done': False}
         except Exception:
             pass
         self._fp_album_tick(msgs, dids, acc, with_sound, hide_cap, 0)
@@ -5370,25 +5536,14 @@ class ScrollToMediaPlugin(BasePlugin):
                     allp = False
                     if n == 0:
                         self._fp_dl(m, md, acc, k)
-            rows.append((m, k, md, p))
+        rows.append((m, k, md, p))
+        got = sum(1 for r in rows if r[3] is not None)
         if allp:
             self._fp_album_post(rows, dids, acc, with_sound, hide_cap)
             return
         if n >= 150:
-            self._fp_toast('相册下载超时，改为逐条发送')
-            good = 0
-            for m, k, md, p in rows:
-                if md is None or p is None:
-                    continue
-                cap = '' if hide_cap else self._fp_cap_of(m)
-                got = self._fp_send_dids(m, k, md, p, cap,
-                                         self._fp_ents(m, cap, acc), dids, acc, with_sound)
-                if got:
-                    good += got
-            if good:
-                self._fp_done_tip(good)
-            else:
-                self._fp_toast('相册发送失败，请重试')
+            # 不拆组：超时也不把相册拆成单条，直接放弃本次发送
+            self._fp_toast('相册尚未完整下载，已取消发送，请稍后重试')
             return
         try:
             from org.telegram.messenger import AndroidUtilities
@@ -5406,15 +5561,12 @@ class ScrollToMediaPlugin(BasePlugin):
                 inv = bool(int(_field(_field(rows[0][0], 'messageOwner'), 'invert_media') or 0))
             except Exception:
                 inv = False
-        last = -1
-        for _i in range(len(rows) - 1, -1, -1):
-            if rows[_i][3] is not None:
-                last = _i
-                break
-        valid = 0
-        for r in rows:
-            if r[3] is not None:
-                valid += 1
+        # 不拆组：任一成员缺路径则整组不发送
+        if any(r[3] is None for r in rows):
+            self._fp_toast('相册尚未完整下载，已取消发送，请稍后重试')
+            return
+        last = len(rows) - 1
+        valid = len(rows)
         sent = 0
         for did in dids:
             try:
@@ -5804,12 +5956,6 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             return False
 
-    def _jf_multi_select(self):
-        try:
-            return bool(self.get_setting('join_folder_multi_select', False))
-        except Exception:
-            return False
-
     def _jf_filter_checked(self, filt, did, account):
         try:
             if self._jf_is_arch(filt):
@@ -5860,9 +6006,12 @@ class ScrollToMediaPlugin(BasePlugin):
             for i in range(int(rows.size())):
                 filt = rows.get(i)
                 fid = int(self._jf_get(filt, 'id') or 0)
-                if fid <= 0:
+                if fid <= 0 and fid != JF_ALL_ID:
                     continue
-                states = {value: bool(self._jf_filter_checked(filt, value, account)) for value in dids}
+                try:
+                    states = {value: bool(self._jf_filter_checked(filt, value, account)) for value in dids}
+                except Exception:
+                    states = {value: False for value in dids}
                 current = any(states.values())
                 filters[fid] = filt
                 initial[fid] = current
@@ -5898,8 +6047,6 @@ class ScrollToMediaPlugin(BasePlugin):
         self.log('[JF] click hooks=%d' % len(self._jf_click_hooks))
 
     def _jf_click(self, sheet, cell, index):
-        if not self._jf_multi_select():
-            return False
         selection = getattr(self, '_jf_selection', None)
         if selection is None or sheet != selection.get('sheet'):
             return False
@@ -5909,13 +6056,12 @@ class ScrollToMediaPlugin(BasePlugin):
                 selection['adapter'] = adapter
             filt = adapter.getItem(int(index)) if adapter is not None else None
             fid = int(self._jf_get(filt, 'id') or 0) if filt is not None else 0
-            if fid <= 0 or fid not in selection['values']:
+            if fid != JF_ALL_ID and (fid <= 0 or fid not in selection['values']):
                 return False
             value = not bool(selection['values'][fid])
             selection['values'][fid] = value
             selection.setdefault('touched', set()).add(fid)
-            if fid == 1 and sheet == getattr(self, '_jf_arch_sheet', None):
-                self._jf_arch_pending = None
+            self._jf_mutex(selection, fid, value)
             ignore = self._jf_get(sheet, 'ignoreLayout')
             guarded = ignore is not None and self._jf_put(sheet, 'ignoreLayout', True)
             try:
@@ -5935,6 +6081,67 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             self._jf_err('click-state')
             return False
+
+    def _jf_mutex(self, selection, fid, value):
+        # 归档(1) ⇄ 所有聊天(JF_ALL_ID) 互斥：勾一个自动取消另一个
+        try:
+            if value is not True or fid not in (1, JF_ALL_ID):
+                return
+            other = JF_ALL_ID if fid == 1 else 1
+            if other not in selection.get('values', {}):
+                return
+            if not selection['values'].get(other):
+                return
+            selection['values'][other] = False
+            selection.setdefault('touched', set()).add(other)
+            ad = selection.get('adapter')
+            if ad is None:
+                return
+            n = int(ad.getItemCount())
+            for i in range(n):
+                try:
+                    f = ad.getItem(i)
+                    ofid = int(self._jf_get(f, 'id') or 0)
+                    if ofid != other:
+                        continue
+                    sheet = selection.get('sheet')
+                    rv = None
+                    try:
+                        root = sheet.getWindow().getDecorView()
+                        rv = self._fp_find_named(root, 'RecyclerListView', 14)
+                    except Exception:
+                        rv = None
+                    if rv is None:
+                        continue
+                    try:
+                        lm = rv.getLayoutManager()
+                    except Exception:
+                        lm = None
+                    if lm is None:
+                        continue
+                    try:
+                        holder = lm.findViewByPosition(i)
+                    except Exception:
+                        holder = None
+                    if holder is None:
+                        continue
+                    cell = self._jf_get(holder, 'itemView')
+                    if cell is None:
+                        cell = getattr(holder, 'itemView', None)
+                    if cell is None:
+                        continue
+                    try:
+                        cell.setChecked(False)
+                    except Exception:
+                        try:
+                            from java import jboolean
+                            cell.setChecked(jboolean(False))
+                        except Exception:
+                            pass
+                except Exception:
+                    continue
+        except Exception:
+            self._jf_err('mutex')
 
     def _jf_bind_ensure(self):
         if getattr(self, '_jf_bind_hooked', False):
@@ -5956,8 +6163,6 @@ class ScrollToMediaPlugin(BasePlugin):
         self.log('[JF] bind hooks=%d' % len(self._jf_bind_hooks))
 
     def _jf_bind(self, adapter, holder, index):
-        if not self._jf_multi_select():
-            return
         selection = getattr(self, '_jf_selection', None)
         if selection is None or adapter != selection.get('adapter'):
             return
@@ -5989,7 +6194,7 @@ class ScrollToMediaPlugin(BasePlugin):
                         items.append((int(did), int(fid), filt, bool(value)))
         batch = {'items': items, 'index': 0, 'active': False,
                  'did': int(dids[0]), 'account': int(selection['account']),
-                 'frag': selection.get('frag')}
+                 'frag': selection.get('frag'), 'all_dids': list(dids)}
         self.log('[JF] commit n=%d dids=%d' % (len(items), len(dids)))
         if not items:
             return
@@ -6031,6 +6236,11 @@ class ScrollToMediaPlugin(BasePlugin):
         batch['active'] = True
         account = int(batch['account'])
         frag = batch.get('frag')
+        if fid == JF_ALL_ID:
+            if want:
+                self._jf_clear_all(list(batch.get('all_dids') or [did]), account, frag)
+            self._jf_batch_advance(batch)
+            return
         if fid == 1:
             self._jf_archive_did(did, account, want, batch=batch)
             return
@@ -6098,8 +6308,7 @@ class ScrollToMediaPlugin(BasePlugin):
         self._jf_notice_next()
 
     def _jf_notice(self, did, filt, account, added):
-        if (getattr(self, '_unloaded', False) or
-                not (self._jf_wanted() or self._jf_multi_select())):
+        if (getattr(self, '_unloaded', False) or not self._jf_wanted()):
             return False
         try:
             from client_utils import get_last_fragment
@@ -6178,12 +6387,8 @@ class ScrollToMediaPlugin(BasePlugin):
 
     def _jf_ensure(self):
         try:
-            if not self._jf_multi_select() and getattr(self, '_jf_selection', None) is not None:
-                self._jf_selection = None
-                self._jf_state = None
-                self._jf_arch_pending = None
-            if (self._jf_wanted() or self._jf_multi_select() or
-                    self._jf_archive_on() or self._jf_all_on()):
+            if (self._jf_wanted() or self._jf_archive_on() or
+                    self._jf_all_on()):
                 self._jf_install()
             else:
                 self._jf_uninstall()
@@ -6251,10 +6456,6 @@ class ScrollToMediaPlugin(BasePlugin):
             self._jf_bind_ensure()
         except Exception:
             pass
-        try:
-            self._jf_cell_ensure()
-        except Exception:
-            pass
         self.log('[JF] install ok=%s n=%d %s self=%d' % (ok, len(self._jf_hooks), ','.join(self._jf_names), self._jf_self_uid(self._jf_account())))
 
 
@@ -6305,16 +6506,8 @@ class ScrollToMediaPlugin(BasePlugin):
                 pass
         self._jf_dismiss_hooks = []
         self._jf_dismiss_hooked = False
-        for h in (getattr(self, '_jf_cell_hooks', None) or []):
-            try:
-                self.unhook_method(h)
-            except Exception:
-                pass
-        self._jf_cell_hooks = []
-        self._jf_cell_hooked = False
         self._jf_arch_filt = None
         self._jf_state = None
-        self._jf_arch_pending = None
         self._jf_pf = None
         self._jf_tried = False
 
@@ -6432,7 +6625,6 @@ class ScrollToMediaPlugin(BasePlugin):
             ids.add(JLong(did))
             self._jf_state = (did, account, frag)
             self._jf_selection = None
-            self._jf_arch_pending = None
             try:
                 self._jf_fix_text(frag, False)
             except Exception:
@@ -6442,8 +6634,6 @@ class ScrollToMediaPlugin(BasePlugin):
             pre = bool(self.get_setting('join_folder_archive_default', False)) and self._jf_archive_on()
             self._jf_arch_default_on = pre
             self._jf_arch_sheet = sheet
-            if pre:
-                self._jf_arch_pending = (did, account)
             sheet.setDelegate(_JfSheetDelegate(self))
             self._jf_arch_default_on = False
             frag.showDialog(sheet)
@@ -6553,18 +6743,28 @@ class ScrollToMediaPlugin(BasePlugin):
                     continue
             f = jclass('org.telegram.messenger.MessagesController$DialogFilter')()
             self._jf_put(f, 'id', JF_ALL_ID)
-            self._jf_put(f, 'name', '所有文件夹（不归类）')
+            self._jf_put(f, 'name', '所有聊天（不归类）')
             self._jf_put(f, 'flags', 0)
             self._jf_put(f, 'color', 0)
             self._jf_put(f, 'emoticon', '')
             self._jf_put(f, 'alwaysShow', JArrayList())
             self._jf_put(f, 'neverShow', JArrayList())
             self._jf_put(f, 'pinnedDialogs', LongSparseIntArray())
-            lst.add(0, f)
+            # 排列：归档 idx0、所有聊天 idx1、其后是真实文件夹
+            pos = 0
+            try:
+                f0 = lst.get(0)
+                if int(self._jf_get(f0, 'id')) == 1:
+                    pos = 1
+            except Exception:
+                pos = int(lst.size())
+            if pos > int(lst.size()):
+                pos = int(lst.size())
+            lst.add(pos, f)
             ad = self._jf_get(sheet, 'adapter')
             if ad is not None:
                 ad.notifyDataSetChanged()
-            self.log('[JF] all row on n=%d' % int(lst.size()))
+            self.log('[JF] all row on pos=%d n=%d' % (pos, int(lst.size())))
         except Exception:
             self._jf_err('allrow')
 
@@ -6580,16 +6780,6 @@ class ScrollToMediaPlugin(BasePlugin):
             if sel is None:
                 return al
             n = int(sel.size())
-            pend = getattr(self, '_jf_arch_pending', None)
-            dfl = bool(getattr(self, '_jf_arch_default_on', False)) or pend is not None
-            self.log('[JF] seed n=%d def=%d pend=%d' % (n, 1 if dfl else 0, 1 if pend is not None else 0))
-            if dfl:
-                for i in range(n):
-                    try:
-                        al.add(JLong(int(sel.get(i))))
-                    except Exception:
-                        continue
-                return al
             for i in range(n):
                 try:
                     did = int(sel.get(i))
@@ -6630,89 +6820,6 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             self._jf_err('archsync')
 
-    def _jf_cell_ensure(self):
-        if getattr(self, '_jf_cell_hooked', False):
-            return
-        self._jf_cell_hooks = getattr(self, '_jf_cell_hooks', [])
-        try:
-            from java.lang import Class
-            cls = Class.forName('org.telegram.ui.ActionBar.BottomSheet$BottomSheetCell')
-        except Exception:
-            return
-        try:
-            for m in cls.getDeclaredMethods():
-                if str(m.getName()) not in ('setChecked', 'setTextAndIcon'):
-                    continue
-                try:
-                    m.setAccessible(True)
-                    h = self.hook_method(m, _JfCellHook(self))
-                    if h is not None:
-                        self._jf_cell_hooks.append(h)
-                except Exception:
-                    continue
-        except Exception:
-            pass
-        self._jf_cell_hooked = bool(self._jf_cell_hooks)
-        self.log('[JF] cell hooks=%d' % len(self._jf_cell_hooks))
-
-    def _jf_cell_check(self, cell):
-        if getattr(self, '_jf_arch_pending', None) is None:
-            return
-        if getattr(self, '_jf_cell_busy', False):
-            return
-        try:
-            sheet = getattr(self, '_jf_arch_sheet', None)
-            root = sheet.getWindow().getDecorView() if sheet is not None else None
-            parent = cell
-            for _ in range(24):
-                if parent is None or parent == root:
-                    break
-                parent = parent.getParent()
-            if root is None or parent != root:
-                return
-        except Exception:
-            return
-        try:
-            tv = _field(cell, 'textView')
-            if tv is None:
-                self._crit('jf_cell_tv')
-                return
-            t = str(tv.getText())
-        except Exception:
-            return
-        if '归档' not in t:
-            return
-        self._jf_cell_busy = True
-        try:
-            from org.telegram.messenger import AndroidUtilities
-            AndroidUtilities.runOnUIThread(_JfRunner(self, lambda: self._jf_cell_apply(cell)), 0)
-        except Exception:
-            self._crit('jf_cell_post')
-        finally:
-            self._jf_cell_busy = False
-
-    def _jf_cell_apply(self, cell):
-        if getattr(self, '_jf_arch_pending', None) is None:
-            return
-        try:
-            if bool(cell.isChecked()):
-                return
-        except Exception:
-            pass
-        try:
-            from java import jboolean
-            cell.setChecked(jboolean(True), jboolean(True))
-            self.log('[JF] cell chk2')
-            return
-        except Exception:
-            pass
-        try:
-            from java import jboolean
-            cell.setChecked(jboolean(True))
-            self.log('[JF] cell chk1')
-        except Exception:
-            self._crit('jf_cell_chk')
-
     def _jf_dismiss_ensure(self):
         if getattr(self, '_jf_dismiss_hooked', False):
             return
@@ -6739,31 +6846,139 @@ class ScrollToMediaPlugin(BasePlugin):
         self._jf_dismiss_hooked = bool(self._jf_dismiss_hooks)
         self.log('[JF] dismiss hooks=%d' % len(self._jf_dismiss_hooks))
 
+    def _jf_btn_pick(self, sheet, confirm):
+        try:
+            selection = getattr(self, '_jf_selection', None)
+            if selection is None or sheet != selection.get('sheet'):
+                return
+            selection['cancelled'] = not bool(confirm)
+            selection['confirmed'] = bool(confirm)
+            self.log('[JF] btn %s' % ('ok' if confirm else 'cancel'))
+            try:
+                sheet.dismiss()
+            except Exception:
+                pass
+        except Exception:
+            self._jf_err('btnpick')
+
+    def _jf_btn_ensure(self, sheet):
+        if sheet is None:
+            return
+        try:
+            from org.telegram.messenger import AndroidUtilities
+            AndroidUtilities.runOnUIThread(
+                _JfRunner(self, lambda: self._jf_btn_install(sheet)), 350)
+        except Exception:
+            pass
+
+    def _jf_btn_install(self, sheet):
+        if sheet is None or getattr(self, '_unloaded', False):
+            return
+        selection = getattr(self, '_jf_selection', None)
+        if selection is None or sheet != selection.get('sheet'):
+            return
+        try:
+            from android.widget import LinearLayout, TextView, FrameLayout
+            from android.graphics.drawable import GradientDrawable
+            from android.graphics import Typeface
+            from org.telegram.messenger import AndroidUtilities
+            dp = AndroidUtilities.dp
+        except Exception:
+            self._crit('jf_btn_cls')
+            return
+        try:
+            root = sheet.getWindow().getDecorView()
+        except Exception:
+            return
+        try:
+            rv = self._fp_find_named(root, 'RecyclerListView', 14)
+            if rv is None:
+                self._crit('jf_btn_rv')
+                return
+            host = rv.getParent()
+            if host is None:
+                self._crit('jf_btn_host')
+                return
+            host_cls = str(host.getClass().getName())
+            self.log('[JF] btn host=%s' % host_cls)
+            tagv = None
+            try:
+                n = int(host.getChildCount())
+                for i in range(n):
+                    c = host.getChildAt(i)
+                    t = c.getTag()
+                    if t is not None and str(t) == 'jf_btns':
+                        tagv = c
+                        break
+            except Exception:
+                tagv = None
+            if tagv is not None:
+                return
+            accent = self._fp_theme('key_featuredStickers_addButton', -13421773)
+            gray = self._fp_theme('key_windowBackgroundWhiteGrayText2', -8611273)
+            bg = self._fp_theme('key_windowBackgroundWhite', -1)
+            ctx = host.getContext()
+            row = LinearLayout(ctx)
+            row.setOrientation(0)
+            row.setGravity(17)
+            try:
+                gd = GradientDrawable()
+                gd.setColor(int(bg))
+                gd.setCornerRadii([float(dp(12.0)), float(dp(12.0)), float(dp(12.0)), float(dp(12.0)), 0.0, 0.0, 0.0, 0.0])
+                row.setBackground(gd)
+            except Exception:
+                try:
+                    gd = GradientDrawable()
+                    gd.setColor(int(bg))
+                    gd.setCornerRadius(float(dp(12.0)))
+                    row.setBackground(gd)
+                except Exception:
+                    pass
+            def make_btn(text, color, confirm_flag):
+                b = TextView(ctx)
+                b.setText(text)
+                b.setTextSize(2, 15.0)
+                b.setGravity(17)
+                b.setSingleLine(True)
+                b.setTextColor(int(color))
+                b.setTypeface(AndroidUtilities.bold())
+                b.setOnClickListener(_JfBtnClick(self, sheet, confirm_flag))
+                pad = int(dp(16.0))
+                b.setPadding(pad, int(dp(10.0)), pad, int(dp(12.0)))
+                return b
+            bcancel = make_btn('取消', gray, False)
+            bok = make_btn('确认', accent, True)
+            lpw = jclass('android.widget.LinearLayout$LayoutParams')(0, -2, 1.0)
+            row.addView(bcancel, lpw)
+            row.addView(bok, jclass('android.widget.LinearLayout$LayoutParams')(0, -2, 1.0))
+            row.setTag('jf_btns')
+            try:
+                host.addView(row, jclass('android.widget.FrameLayout$LayoutParams')(-1, -2, 81))
+            except Exception:
+                host.addView(row)
+            self.log('[JF] btn row installed')
+        except Exception:
+            self._jf_err('btninstall')
+
     def _jf_after_dismiss(self, sheet):
         selection = getattr(self, '_jf_selection', None)
-        if (self._jf_multi_select() and selection is not None and
-                sheet == selection.get('sheet')):
+        if (selection is not None and sheet == selection.get('sheet')):
+            confirmed = bool(selection.get('confirmed'))
             self._jf_selection = None
             self._jf_sheet = None
             self._jf_state = None
-            self._jf_arch_pending = None
             self._jf_arch_sheet = None
-            self._jf_commit_selection(selection)
+            if confirmed:
+                self._jf_commit_selection(selection)
+            else:
+                self.log('[JF] commit skipped (cancel)')
             return
         if sheet != getattr(self, '_jf_arch_sheet', None):
             return
-        pend = getattr(self, '_jf_arch_pending', None)
-        self._jf_arch_pending = None
         self._jf_arch_sheet = None
         if sheet == getattr(self, '_jf_sheet', None):
             self._jf_sheet = None
             self._jf_state = None
-        if pend is not None:
-            try:
-                did, account = pend
-                self._jf_post(lambda: self._jf_archive_did(did, account, True), None)
-            except Exception:
-                self._crit('jf_arch_default')
 
     def _jf_sheet_account(self, sheet):
         frag = self._jf_get(sheet, 'fragment')
@@ -6807,7 +7022,7 @@ class ScrollToMediaPlugin(BasePlugin):
             except Exception:
                 pass
         try:
-            if self._jf_multi_select() and getattr(self, '_jf_selection', None) is None:
+            if getattr(self, '_jf_selection', None) is None:
                 state = getattr(self, '_jf_state', None)
                 if (state is not None and self._jf_wanted() and
                         (sheet is join_sheet or sheet == join_sheet)):
@@ -6827,11 +7042,15 @@ class ScrollToMediaPlugin(BasePlugin):
                     raise ValueError('selection seed unavailable')
                 selection['frag'] = frag
                 selection['adapter'] = self._jf_get(sheet, 'adapter')
+                selection.setdefault('confirmed', False)
+                selection.setdefault('cancelled', False)
                 self._jf_selection = selection
         except Exception:
             self._jf_err('seed-sheet')
-        if not (self._jf_archive_on() or self._jf_multi_select()):
-            return
+        try:
+            self._jf_btn_ensure(sheet)
+        except Exception:
+            pass
         try:
             d = self._jf_get(sheet, 'delegate')
             if d is None:
@@ -6920,8 +7139,6 @@ class ScrollToMediaPlugin(BasePlugin):
 
     def _jf_sheet_archive(self, sheet, on=True):
         account = self._jf_sheet_account(sheet)
-        if sheet == getattr(self, '_jf_arch_sheet', None):
-            self._jf_arch_pending = None
         if sheet == getattr(self, '_jf_sheet', None):
             self._jf_state = None
         frag = None
@@ -6978,6 +7195,7 @@ class ScrollToMediaPlugin(BasePlugin):
             return False
 
     def _jf_select(self, filt, param):
+        # fallback：selection 不可用时退回旧的直执行路径
         st = getattr(self, '_jf_state', None)
         if filt is None or st is None:
             return
@@ -6989,11 +7207,9 @@ class ScrollToMediaPlugin(BasePlugin):
                 fid = int(self._jf_get(filt, 'id'))
             except Exception:
                 fid = 0
-        self.log('[JF] pick id=%d' % fid)
+        self.log('[JF] pick(fallback) id=%d' % fid)
         if fid == JF_ALL_ID:
-            self._jf_arch_pending = None
-            sel = getattr(self, '_jf_selection', None)
-            targets = list(sel['dids']) if sel is not None and sel.get('dids') else [did]
+            targets = [did]
             self._jf_post(lambda: self._jf_clear_all(targets, account, frag), frag)
             return
         if filt is None or fid <= 0:
@@ -7001,7 +7217,6 @@ class ScrollToMediaPlugin(BasePlugin):
             return
         checked = self._jf_bool(param)
         if self._jf_is_arch(filt):
-            self._jf_arch_pending = None
             self._jf_post(lambda: self._jf_archive_did(did, account, not checked), frag)
         elif checked:
             self._jf_post(lambda: self._jf_unpick(did, filt, account, frag), frag)
@@ -7055,7 +7270,7 @@ class ScrollToMediaPlugin(BasePlugin):
             except Exception:
                 pass
         self._jf_reload(account)
-        self._fp_toast('已移至「所有文件夹」（不归类）')
+        self._fp_toast('已移至「所有聊天」（不归类）')
         self.log('[JF] clear-all dids=%d ops=%d' % (len(targets), k))
 
     def _jf_post(self, fn, frag=None, delay=250):
@@ -8198,9 +8413,6 @@ class ScrollToMediaPlugin(BasePlugin):
         items.append(ui_settings.Header(text='隐私与其它'))
         items.append(ui_settings.Switch(key='anti_spoiler', text='自动展开剧透内容', default=False, on_change=self._on_flag_change))
         items.append(ui_settings.Switch(key='remove_flag_secure', text='移除截屏/录屏限制', default=False, on_change=self._on_flag_change))
-        items.append(ui_settings.Switch(key='hide_assigned_channels', text='在「所有」中隐藏已分配的频道', default=False, on_change=self._on_flag_change))
-        items.append(ui_settings.Switch(key='hide_assigned_groups', text='在「所有」中隐藏已分配的群组', default=False, on_change=self._on_flag_change))
-        items.append(ui_settings.Switch(key='hide_assigned_bots', text='在「所有」中隐藏已分配的Bot', default=False, on_change=self._on_flag_change))
         return items
 
     def _fp_mode_item(self):
@@ -8264,10 +8476,12 @@ class ScrollToMediaPlugin(BasePlugin):
     def _folder_settings_page(self):
         return [
             ui_settings.Switch(key='join_folder', text='加入频道/群组时选择聊天文件夹', default=False, on_change=self._on_flag_change),
-            ui_settings.Switch(key='join_folder_multi_select', text='文件夹支持批量选择', default=False, subtext='关闭弹窗后统一保存', on_change=self._on_flag_change),
             ui_settings.Switch(key='join_folder_archive', text='文件夹列表包含「归档」', default=False, on_change=self._on_flag_change),
-            ui_settings.Switch(key='join_folder_archive_default', text='加入时默认勾选「归档」', default=False, on_change=self._on_flag_change),
-            ui_settings.Switch(key='join_folder_all', text='文件夹列表包含「所有文件夹（不归类）」', default=False, subtext='选中后从归档与所有文件夹移出', on_change=self._on_flag_change),
+            ui_settings.Switch(key='join_folder_archive_default', text='加入时默认勾选「归档」', default=False, subtext='需开启「文件夹列表包含归档」', on_change=self._on_flag_change),
+            ui_settings.Switch(key='join_folder_all', text='文件夹列表包含「所有聊天（不归类）」', default=False, subtext='选中后从归档与所有文件夹移出', on_change=self._on_flag_change),
+            ui_settings.Switch(key='hide_assigned_channels', text='隐藏已分配的频道', default=False, on_change=self._on_flag_change),
+            ui_settings.Switch(key='hide_assigned_groups', text='隐藏已分配的群组', default=False, on_change=self._on_flag_change),
+            ui_settings.Switch(key='hide_assigned_bots', text='隐藏已分配的机器人', default=False, on_change=self._on_flag_change),
         ]
 
     def _on_flag_change(self, value):
