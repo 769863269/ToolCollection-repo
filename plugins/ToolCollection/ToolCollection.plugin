@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.8.4'
+__version__ = '2.8.5'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -4378,11 +4378,7 @@ class ScrollToMediaPlugin(BasePlugin):
         try:
             if not bool(self.get_setting('fp_hint_seen', False)):
                 self.set_setting('fp_hint_seen', True, reload_settings=False)
-                from android.widget import Toast
-                from org.telegram.messenger import ApplicationLoader
-                Toast.makeText(ApplicationLoader.applicationContext,
-                               '点图标切换：隐藏说明 / 无引用 / 静默；长按图标看说明',
-                               Toast.LENGTH_LONG).show()
+                self._fp_toast('点图标切换：隐藏说明 / 无引用 / 静默；长按图标看说明')
         except Exception:
             pass
         if st.get('native') or st.get('nq') or bool(_field(alert, 'hideSendersName')):
@@ -5035,12 +5031,7 @@ class ScrollToMediaPlugin(BasePlugin):
             msg = '纯文字消息没有可隐藏的说明文字'
         else:
             msg = '静默：消息照常送达，只是不响铃、不弹通知'
-        try:
-            from android.widget import Toast
-            from org.telegram.messenger import ApplicationLoader
-            Toast.makeText(ApplicationLoader.applicationContext, msg, 1).show()
-        except Exception:
-            self._crit('fp_tip')
+        self._fp_toast(msg)
 
     def _fp_flip(self, alert, key, field=None):
         st = self._fp_state(alert, True)
@@ -6531,8 +6522,18 @@ class ScrollToMediaPlugin(BasePlugin):
         self._jf_notice_next()
 
     def _jf_notice(self, did, filt, account, added):
-        if (getattr(self, '_unloaded', False) or not self._jf_wanted()):
+        if getattr(self, '_unloaded', False):
             return False
+        if not self._jf_wanted():
+            # 纯归档提示（filt 为归档过滤器 id==1）只要求归档开关开启，
+            # 否则 join_folder 关闭时官方归档面板的操作将不弹任何提示
+            try:
+                arch = (self._jf_archive_on() and filt is not None and
+                        int(self._jf_get(filt, 'id') or 0) == 1)
+            except Exception:
+                arch = False
+            if not arch:
+                return False
         try:
             from client_utils import get_last_fragment
             from java import jint, jlong
