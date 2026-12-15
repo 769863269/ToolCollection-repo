@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.7.6'
+__version__ = '2.8.0'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -648,7 +648,10 @@ class _JfWrapDelegate(_JF_DELEGATE_BASE):
                     value = not bool(sel['values'][fid])
                     sel['values'][fid] = value
                     sel.setdefault('touched', set()).add(fid)
-                    self.plugin._jf_mutex(sel, fid, value)
+                    cancelled = self.plugin._jf_mutex(sel, fid, value)
+                    for other in cancelled:
+                        self.plugin._jf_commit_fid(sel, other, False)
+                    self.plugin._jf_commit_fid(sel, fid, value)
                     try:
                         ad = sel.get('adapter')
                         if ad is not None:
@@ -818,21 +821,6 @@ class _FpDismissHook(MethodHook):
     def before_hooked_method(self, param):
         try:
             self.plugin._fp_detach(param.thisObject)
-        except Exception:
-            pass
-
-
-class _JfBtnClick(_FP_CLICK_BASE):
-
-    def __init__(self, plugin, sheet, confirm):
-        super().__init__()
-        self.plugin = plugin
-        self.sheet = sheet
-        self.confirm = bool(confirm)
-
-    def onClick(self, v):
-        try:
-            self.plugin._jf_btn_pick(self.sheet, self.confirm)
         except Exception:
             pass
 
@@ -6061,7 +6049,10 @@ class ScrollToMediaPlugin(BasePlugin):
             value = not bool(selection['values'][fid])
             selection['values'][fid] = value
             selection.setdefault('touched', set()).add(fid)
-            self._jf_mutex(selection, fid, value)
+            cancelled = self._jf_mutex(selection, fid, value)
+            for other in cancelled:
+                self._jf_commit_fid(selection, other, False)
+            self._jf_commit_fid(selection, fid, value)
             ignore = self._jf_get(sheet, 'ignoreLayout')
             guarded = ignore is not None and self._jf_put(sheet, 'ignoreLayout', True)
             try:
@@ -6089,33 +6080,39 @@ class ScrollToMediaPlugin(BasePlugin):
             return False
 
     def _jf_mutex(self, selection, fid, value):
-        # 归档(1) ⇄ 所有聊天(JF_ALL_ID) 互斥：勾一个自动取消另一个
-        changed = False
+        # 勾「所有聊天(不归档)」→ 清空其余所有勾选；勾「归档」→ 仅取消「所有聊天」
+        changed = []
         try:
-            if value is not True or fid not in (1, JF_ALL_ID):
-                return False
-            other = JF_ALL_ID if fid == 1 else 1
-            if other not in selection.get('values', {}):
-                return False
-            if not selection['values'].get(other):
-                return False
-            selection['values'][other] = False
-            selection.setdefault('touched', set()).add(other)
-            changed = True
+            if value is not True:
+                return changed
             sheet = selection.get('sheet')
             ignore = None
             if sheet is not None:
                 ignore = self._jf_get(sheet, 'ignoreLayout')
                 self._jf_put(sheet, 'ignoreLayout', True)
             try:
-                ad = selection.get('adapter')
-                if ad is not None:
-                    ad.notifyDataSetChanged()
+                if int(fid) == JF_ALL_ID:
+                    for other in list(selection.get('values', {}).keys()):
+                        if int(other) == JF_ALL_ID or not selection['values'].get(other):
+                            continue
+                        selection['values'][other] = False
+                        selection.setdefault('touched', set()).add(other)
+                        changed.append(int(other))
+                elif int(fid) == 1:
+                    other = JF_ALL_ID
+                    if selection['values'].get(other):
+                        selection['values'][other] = False
+                        selection.setdefault('touched', set()).add(other)
+                        changed.append(int(other))
             except Exception:
                 pass
             finally:
                 if sheet is not None and ignore is not None:
                     self._jf_put(sheet, 'ignoreLayout', bool(ignore))
+            if changed:
+                ad = selection.get('adapter')
+                if ad is not None:
+                    ad.notifyDataSetChanged()
         except Exception:
             self._jf_err('mutex')
         return changed
@@ -6156,34 +6153,42 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             self._jf_err('bind-state')
 
-    def _jf_commit_selection(self, selection):
-        items = []
-        dids = selection.get('dids') or [selection['did']]
-        for fid, value in selection.get('values', {}).items():
-            initial = bool(selection.get('initial', {}).get(fid, False))
-            if fid not in selection.get('touched', ()) and bool(value) == initial:
-                continue
+    def _jf_commit_fid(self, selection, fid, value):
+        # 点击即生效：对单个 fid 立即生成并执行批量操作
+        try:
+            dids = selection.get('dids') or [selection['did']]
+            fid = int(fid)
+            items = []
             filt = selection.get('filters', {}).get(fid)
             if filt is not None:
                 states = selection.get('initial_by_dialog', {}).get(fid, {})
+                initial = bool(selection.get('initial', {}).get(fid, False))
                 for did in dids:
                     if bool(states.get(did, initial)) != bool(value):
-                        items.append((int(did), int(fid), filt, bool(value)))
-        batch = {'items': items, 'index': 0, 'active': False,
-                 'did': int(dids[0]), 'account': int(selection['account']),
-                 'frag': selection.get('frag'), 'all_dids': list(dids)}
-        self.log('[JF] commit n=%d dids=%d' % (len(items), len(dids)))
-        if not items:
-            return
-        if getattr(self, '_jf_batch', None) is None:
-            self._jf_batch = batch
-            self._jf_batch_next()
-        else:
-            queue = getattr(self, '_jf_batches', None)
-            if queue is None:
-                queue = []
-                self._jf_batches = queue
-            queue.append(batch)
+                        items.append((int(did), fid, filt, bool(value)))
+            elif fid == JF_ALL_ID:
+                if value:
+                    items.append((int(dids[0]), fid, None, True))
+            elif fid == 1:
+                for did in dids:
+                    items.append((int(did), fid, None, bool(value)))
+            if not items:
+                return
+            batch = {'items': items, 'index': 0, 'active': False,
+                     'did': int(dids[0]), 'account': int(selection['account']),
+                     'frag': selection.get('frag'), 'all_dids': list(dids)}
+            self.log('[JF] live fid=%d on=%d n=%d' % (fid, 1 if value else 0, len(items)))
+            if getattr(self, '_jf_batch', None) is None:
+                self._jf_batch = batch
+                self._jf_batch_next()
+            else:
+                queue = getattr(self, '_jf_batches', None)
+                if queue is None:
+                    queue = []
+                    self._jf_batches = queue
+                queue.append(batch)
+        except Exception:
+            self._jf_err('commitfid')
 
     def _jf_batch_advance(self, batch):
         if batch is None or batch is not getattr(self, '_jf_batch', None):
@@ -6823,134 +6828,14 @@ class ScrollToMediaPlugin(BasePlugin):
         self._jf_dismiss_hooked = bool(self._jf_dismiss_hooks)
         self.log('[JF] dismiss hooks=%d' % len(self._jf_dismiss_hooks))
 
-    def _jf_btn_pick(self, sheet, confirm):
-        try:
-            selection = getattr(self, '_jf_selection', None)
-            if selection is None or sheet != selection.get('sheet'):
-                return
-            selection['cancelled'] = not bool(confirm)
-            selection['confirmed'] = bool(confirm)
-            self.log('[JF] btn %s' % ('ok' if confirm else 'cancel'))
-            try:
-                sheet.dismiss()
-            except Exception:
-                pass
-        except Exception:
-            self._jf_err('btnpick')
-
-    def _jf_btn_ensure(self, sheet):
-        if sheet is None:
-            return
-        try:
-            from org.telegram.messenger import AndroidUtilities
-            for wait in (400, 1200, 2500, 4500):
-                AndroidUtilities.runOnUIThread(
-                    _JfRunner(self, lambda w=wait: self._jf_btn_install(sheet, w)), wait)
-        except Exception:
-            pass
-
-    def _jf_btn_install(self, sheet, wait=0):
-        if sheet is None or getattr(self, '_unloaded', False):
-            return
-        selection = getattr(self, '_jf_selection', None)
-        if selection is None or sheet != selection.get('sheet'):
-            return
-        try:
-            from android.widget import LinearLayout, TextView, FrameLayout
-            from android.graphics.drawable import GradientDrawable
-            from android.graphics import Typeface
-            from org.telegram.messenger import AndroidUtilities
-            dp = AndroidUtilities.dp
-        except Exception:
-            self._crit('jf_btn_cls')
-            return
-        try:
-            root = sheet.getWindow().getDecorView()
-        except Exception:
-            return
-        try:
-            rv = self._fp_find_named(root, 'RecyclerListView', 14)
-            if rv is None:
-                self._crit('jf_btn_rv')
-                self.log('[JF] btn miss wait=%d no-RecyclerListView' % wait)
-                return
-            host = rv.getParent()
-            if host is None:
-                self._crit('jf_btn_host')
-                return
-            host_cls = str(host.getClass().getName())
-            self.log('[JF] btn host=%s' % host_cls)
-            tagv = None
-            try:
-                n = int(host.getChildCount())
-                for i in range(n):
-                    c = host.getChildAt(i)
-                    t = c.getTag()
-                    if t is not None and str(t) == 'jf_btns':
-                        tagv = c
-                        break
-            except Exception:
-                tagv = None
-            if tagv is not None:
-                return
-            accent = self._fp_theme('key_featuredStickers_addButton', -13421773)
-            gray = self._fp_theme('key_windowBackgroundWhiteGrayText2', -8611273)
-            bg = self._fp_theme('key_windowBackgroundWhite', -1)
-            ctx = host.getContext()
-            row = LinearLayout(ctx)
-            row.setOrientation(0)
-            row.setGravity(17)
-            try:
-                gd = GradientDrawable()
-                gd.setColor(int(bg))
-                gd.setCornerRadii([float(dp(12.0)), float(dp(12.0)), float(dp(12.0)), float(dp(12.0)), 0.0, 0.0, 0.0, 0.0])
-                row.setBackground(gd)
-            except Exception:
-                try:
-                    gd = GradientDrawable()
-                    gd.setColor(int(bg))
-                    gd.setCornerRadius(float(dp(12.0)))
-                    row.setBackground(gd)
-                except Exception:
-                    pass
-            def make_btn(text, color, confirm_flag):
-                b = TextView(ctx)
-                b.setText(text)
-                b.setTextSize(2, 15.0)
-                b.setGravity(17)
-                b.setSingleLine(True)
-                b.setTextColor(int(color))
-                b.setTypeface(AndroidUtilities.bold())
-                b.setOnClickListener(_JfBtnClick(self, sheet, confirm_flag))
-                pad = int(dp(16.0))
-                b.setPadding(pad, int(dp(10.0)), pad, int(dp(12.0)))
-                return b
-            bcancel = make_btn('取消', gray, False)
-            bok = make_btn('确认', accent, True)
-            lpw = jclass('android.widget.LinearLayout$LayoutParams')(0, -2, 1.0)
-            row.addView(bcancel, lpw)
-            row.addView(bok, jclass('android.widget.LinearLayout$LayoutParams')(0, -2, 1.0))
-            row.setTag('jf_btns')
-            try:
-                host.addView(row, jclass('android.widget.FrameLayout$LayoutParams')(-1, -2, 81))
-            except Exception:
-                host.addView(row)
-            self.log('[JF] btn row installed')
-        except Exception:
-            self._jf_err('btninstall')
-
     def _jf_after_dismiss(self, sheet):
         selection = getattr(self, '_jf_selection', None)
         if (selection is not None and sheet == selection.get('sheet')):
-            confirmed = bool(selection.get('confirmed'))
             self._jf_selection = None
             self._jf_sheet = None
             self._jf_state = None
             self._jf_arch_sheet = None
-            if confirmed:
-                self._jf_commit_selection(selection)
-            else:
-                self.log('[JF] commit skipped (cancel)')
+            self.log('[JF] sheet closed (live-commit mode)')
             return
         if sheet != getattr(self, '_jf_arch_sheet', None):
             return
@@ -7021,15 +6906,9 @@ class ScrollToMediaPlugin(BasePlugin):
                     raise ValueError('selection seed unavailable')
                 selection['frag'] = frag
                 selection['adapter'] = self._jf_get(sheet, 'adapter')
-                selection.setdefault('confirmed', False)
-                selection.setdefault('cancelled', False)
                 self._jf_selection = selection
         except Exception:
             self._jf_err('seed-sheet')
-        try:
-            self._jf_btn_ensure(sheet)
-        except Exception:
-            pass
         try:
             d = self._jf_get(sheet, 'delegate')
             if d is None:
