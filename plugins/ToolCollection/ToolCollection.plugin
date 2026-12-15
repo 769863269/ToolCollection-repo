@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.8.0'
+__version__ = '2.8.1'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -649,8 +649,8 @@ class _JfWrapDelegate(_JF_DELEGATE_BASE):
                     sel['values'][fid] = value
                     sel.setdefault('touched', set()).add(fid)
                     cancelled = self.plugin._jf_mutex(sel, fid, value)
-                    for other in cancelled:
-                        self.plugin._jf_commit_fid(sel, other, False)
+                    for other, oval in cancelled:
+                        self.plugin._jf_commit_fid(sel, other, oval)
                     self.plugin._jf_commit_fid(sel, fid, value)
                     try:
                         ad = sel.get('adapter')
@@ -6050,8 +6050,8 @@ class ScrollToMediaPlugin(BasePlugin):
             selection['values'][fid] = value
             selection.setdefault('touched', set()).add(fid)
             cancelled = self._jf_mutex(selection, fid, value)
-            for other in cancelled:
-                self._jf_commit_fid(selection, other, False)
+            for other, oval in cancelled:
+                self._jf_commit_fid(selection, other, oval)
             self._jf_commit_fid(selection, fid, value)
             ignore = self._jf_get(sheet, 'ignoreLayout')
             guarded = ignore is not None and self._jf_put(sheet, 'ignoreLayout', True)
@@ -6080,11 +6080,12 @@ class ScrollToMediaPlugin(BasePlugin):
             return False
 
     def _jf_mutex(self, selection, fid, value):
-        # 勾「所有聊天(不归档)」→ 清空其余所有勾选；勾「归档」→ 仅取消「所有聊天」
+        # 联动规则：
+        # 勾「所有聊天(不归档)」→ 清空其余所有勾选（含归档）
+        # 勾任意文件夹/归档 → 取消「所有聊天」；开了默认归档且归档未勾 → 自动补勾
+        # 取消勾「所有聊天」→ 恢复：归档（默认归档开启时）+ 上次被清掉的勾选
         changed = []
         try:
-            if value is not True:
-                return changed
             sheet = selection.get('sheet')
             ignore = None
             if sheet is not None:
@@ -6092,18 +6093,40 @@ class ScrollToMediaPlugin(BasePlugin):
                 self._jf_put(sheet, 'ignoreLayout', True)
             try:
                 if int(fid) == JF_ALL_ID:
-                    for other in list(selection.get('values', {}).keys()):
-                        if int(other) == JF_ALL_ID or not selection['values'].get(other):
-                            continue
-                        selection['values'][other] = False
-                        selection.setdefault('touched', set()).add(other)
-                        changed.append(int(other))
-                elif int(fid) == 1:
+                    if value:
+                        selection['last_checked'] = [
+                            int(k) for k, v in selection.get('values', {}).items()
+                            if int(k) != JF_ALL_ID and v]
+                        for other in list(selection.get('values', {}).keys()):
+                            if int(other) == JF_ALL_ID or not selection['values'].get(other):
+                                continue
+                            selection['values'][other] = False
+                            selection.setdefault('touched', set()).add(other)
+                            changed.append((int(other), False))
+                    else:
+                        restore = list(selection.get('last_checked') or [])
+                        if (bool(getattr(self, '_jf_arch_default_on', False)) and
+                                1 in selection.get('values', {}) and 1 not in restore):
+                            restore.insert(0, 1)
+                        for other in restore:
+                            if other in selection.get('values', {}) and not selection['values'].get(other):
+                                selection['values'][other] = True
+                                selection.setdefault('touched', set()).add(other)
+                                changed.append((other, True))
+                        selection['last_checked'] = []
+                else:
                     other = JF_ALL_ID
-                    if selection['values'].get(other):
+                    if other in selection.get('values', {}) and selection['values'].get(other):
                         selection['values'][other] = False
                         selection.setdefault('touched', set()).add(other)
-                        changed.append(int(other))
+                        changed.append((other, False))
+                    if (int(fid) != 1 and value and
+                            bool(getattr(self, '_jf_arch_default_on', False)) and
+                            1 in selection.get('values', {}) and
+                            not selection['values'].get(1)):
+                        selection['values'][1] = True
+                        selection.setdefault('touched', set()).add(1)
+                        changed.append((1, True))
             except Exception:
                 pass
             finally:
