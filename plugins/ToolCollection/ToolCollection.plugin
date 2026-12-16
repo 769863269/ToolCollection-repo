@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.8.7'
+__version__ = '2.8.8'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -2568,16 +2568,8 @@ class ScrollToMediaPlugin(BasePlugin):
             lbl = self._fp_menu_label()
             nqlbl = self._fp_nq_label()
             nlbl = self._fp_native_label()
-            if not self._fp_replace_forward() and not self._fp_menu_has(items, lbl):
-                self._fp_menu_put(icons, items, options, rid, 0, FP_OPTION_ID, lbl)
-            if not self._fp_menu_has(items, nlbl):
-                self._fp_menu_put(icons, items, options, rid, 0, FP_NATIVE_ID, nlbl)
-            if not self._fp_menu_has(items, nqlbl):
-                pos = self._fp_menu_index(items, nlbl)
-                if pos < 0:
-                    pos = self._fp_menu_index(items, lbl)
-                pos = 0 if pos < 0 else pos + 1
-                self._fp_menu_put(icons, items, options, rid, pos, FP_NOQUOTE_ID, nqlbl)
+            self._fp_menu_add_extra(icons, items, options, rid, lbl, nlbl, nqlbl,
+                                    not self._fp_replace_forward())
         except Exception:
             self._crit('fp_seed')
 
@@ -2648,19 +2640,24 @@ class ScrollToMediaPlugin(BasePlugin):
             if icons is None:
                 self._crit('fp_icons_nil')
                 return
-            if want_enh and not self._fp_menu_has(items, lbl):
-                self._fp_menu_put(icons, items, options, rid, 0, FP_OPTION_ID, lbl)
-            if not self._fp_menu_has(items, nlbl):
-                self._fp_menu_put(icons, items, options, rid, 0, FP_NATIVE_ID, nlbl)
-            if not self._fp_menu_has(items, nqlbl):
-                pos = self._fp_menu_index(items, nlbl)
-                if pos < 0:
-                    pos = self._fp_menu_index(items, lbl)
-                pos = 0 if pos < 0 else pos + 1
-                self._fp_menu_put(icons, items, options, rid, pos, FP_NOQUOTE_ID, nqlbl)
+            self._fp_menu_add_extra(icons, items, options, rid, lbl, nlbl, nqlbl,
+                                    want_enh)
         except Exception:
             self._crit('fp_add')
             return
+
+    def _fp_menu_add_extra(self, icons, items, options, rid, lbl, nlbl, nqlbl, want_enh):
+        # 三项菜单插入的共用尾部：增强项（可选）、原生项、无引用项
+        if want_enh and not self._fp_menu_has(items, lbl):
+            self._fp_menu_put(icons, items, options, rid, 0, FP_OPTION_ID, lbl)
+        if not self._fp_menu_has(items, nlbl):
+            self._fp_menu_put(icons, items, options, rid, 0, FP_NATIVE_ID, nlbl)
+        if not self._fp_menu_has(items, nqlbl):
+            pos = self._fp_menu_index(items, nlbl)
+            if pos < 0:
+                pos = self._fp_menu_index(items, lbl)
+            pos = 0 if pos < 0 else pos + 1
+            self._fp_menu_put(icons, items, options, rid, pos, FP_NOQUOTE_ID, nqlbl)
 
     def _fp_vkey(self, v):
         try:
@@ -3773,24 +3770,14 @@ class ScrollToMediaPlugin(BasePlugin):
             pass
 
     def _fp_rx_hit(self, acc, didkey):
-        try:
-            self._fp_rx_state()
-            k = self._fp_rx_key(didkey)
-            if k is None:
-                return
-            for bid, batch in list(self._fp_rx_batches.items()):
-                try:
-                    if int(batch.get('acc', -1)) != int(acc):
-                        continue
-                    if k in batch.get('dids', ()):
-                        batch.setdefault('fail', set()).add(k)
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        self._fp_rx_mark(acc, didkey, 'fail')
 
     def _fp_rx_ok_hit(self, acc, didkey):
         # messageReceivedByServer 成功回执：按 did 归入对应批次。
+        self._fp_rx_mark(acc, didkey, 'ok')
+
+    def _fp_rx_mark(self, acc, didkey, field):
+        # 回执归批：把 did 记到当前账号对应批次的 fail/ok 集合
         try:
             self._fp_rx_state()
             k = self._fp_rx_key(didkey)
@@ -3801,7 +3788,7 @@ class ScrollToMediaPlugin(BasePlugin):
                     if int(batch.get('acc', -1)) != int(acc):
                         continue
                     if k in batch.get('dids', ()):
-                        batch.setdefault('ok', set()).add(k)
+                        batch.setdefault(field, set()).add(k)
                 except Exception:
                     pass
         except Exception:
@@ -3967,41 +3954,7 @@ class ScrollToMediaPlugin(BasePlugin):
 
     def _fp_undo_show(self, txt):
         # 用官方 UndoView 显示自定义文字（无撤销按钮）
-        if getattr(self, '_unloaded', False) or not _FP_FOLD_BASE_OK:
-            return False
-        try:
-            from client_utils import get_last_fragment
-        except Exception:
-            return False
-        frag = get_last_fragment()
-        if frag is None:
-            return False
-        try:
-            if frag.isFinishing() or frag.getParentActivity() is None:
-                return False
-        except Exception:
-            return False
-        try:
-            root = frag.getFragmentView()
-            if root is None or not root.isAttachedToWindow():
-                return False
-        except Exception:
-            return False
-        get_view = getattr(frag, 'getUndoView', None)
-        if get_view is None:
-            return False
-        # 官方 ChatActivity/DialogsActivity 的 getUndoView() 是无参方法，
-        # 传参调用会抛 TypeError；先无参取，失败再兼容旧版带参签名。
-        view = None
-        try:
-            view = get_view()
-        except Exception:
-            pass
-        if view is None:
-            try:
-                view = get_view(True)
-            except Exception:
-                view = None
+        view = self._fp_undo_view()
         if view is None:
             return False
         try:
@@ -4014,6 +3967,48 @@ class ScrollToMediaPlugin(BasePlugin):
             return True
         except Exception:
             return False
+
+    def _fp_undo_view(self):
+        # 取当前可见 fragment 的官方 UndoView；不可用返回 None
+        if getattr(self, '_unloaded', False) or not _FP_FOLD_BASE_OK:
+            return None
+        frag = None
+        try:
+            from client_utils import get_last_fragment
+            frag = get_last_fragment()
+        except Exception:
+            frag = None
+        if frag is None:
+            try:
+                frag = self._fp_host()
+            except Exception:
+                frag = None
+        if frag is None:
+            return None
+        try:
+            if frag.isFinishing() or frag.getParentActivity() is None:
+                return None
+            root = frag.getFragmentView()
+            if root is None or not root.isAttachedToWindow():
+                return None
+        except Exception:
+            return None
+        get_view = getattr(frag, 'getUndoView', None)
+        if get_view is None:
+            return None
+        # 官方 ChatActivity/DialogsActivity 的 getUndoView() 是无参方法，
+        # 传参调用会抛 TypeError；先无参取，失败再兼容旧版带参签名。
+        view = None
+        try:
+            view = get_view()
+        except Exception:
+            pass
+        if view is None:
+            try:
+                view = get_view(True)
+            except Exception:
+                view = None
+        return view
 
     def _fp_theme(self, keyname, dflt):
         try:
@@ -5180,15 +5175,7 @@ class ScrollToMediaPlugin(BasePlugin):
                                         bool(with_sound), bool(hide_cap)):
                 self._fp_toast('相册转发未开始，请稍后重试')
                 return False
-            try:
-                st2 = self._fp_state(alert)
-                if st2 is not None:
-                    attempted = st2.setdefault('attempted', set())
-                    acc2 = int(acc)
-                    for d in dids:
-                        attempted.add((acc2, int(d)))
-            except Exception:
-                pass
+            self._fp_mark_attempted(alert, acc, dids)
             return True
         if kind is not None and nf:
             if path is not None:
@@ -5207,15 +5194,7 @@ class ScrollToMediaPlugin(BasePlugin):
         except Exception:
             sent = False
         if sent:
-            try:
-                st2 = self._fp_state(alert)
-                if st2 is not None:
-                    attempted = st2.setdefault('attempted', set())
-                    acc2 = int(acc)
-                    for d in dids:
-                        attempted.add((acc2, int(d)))
-            except Exception:
-                pass
+            self._fp_mark_attempted(alert, acc, dids)
             self._fp_done_tip(sent)
             _rx_fail = int(getattr(self, '_fp_send_fail', 0) or 0)
             if _rx_fail:
@@ -5230,6 +5209,19 @@ class ScrollToMediaPlugin(BasePlugin):
         self._crit('fp_send_fail')
         self._fp_toast('发送失败，请重试')
         return True
+
+    def _fp_mark_attempted(self, alert, acc, dids):
+        # 记录本批已提交的 (账号, 对话) 组合，避免重复发送
+        try:
+            st = self._fp_state(alert)
+            if st is None:
+                return
+            attempted = st.setdefault('attempted', set())
+            acc2 = int(acc)
+            for d in dids:
+                attempted.add((acc2, int(d)))
+        except Exception:
+            pass
 
     def _fp_album_messages(self, chat, mo):
         if chat is None or mo is None:
@@ -5693,7 +5685,7 @@ class ScrollToMediaPlugin(BasePlugin):
             if ap:
                 from java.io import File
                 f0 = File(str(ap))
-                if bool(f0.exists()) and bool(f0.isFile()) and int(f0.length()) > 0:
+                if self._fp_file_ok(f0):
                     return str(ap)
         except Exception:
             pass
@@ -5702,8 +5694,7 @@ class ScrollToMediaPlugin(BasePlugin):
             fl = FileLoader.getInstance(acc)
             for force in (False, True):
                 f = fl.getPathToAttach(doc, force)
-                if (f is not None and bool(f.exists()) and bool(f.isFile())
-                        and int(f.length()) > 0):
+                if self._fp_file_ok(f):
                     return str(f.getAbsolutePath())
         except Exception:
             pass
@@ -5717,20 +5708,26 @@ class ScrollToMediaPlugin(BasePlugin):
                     ps = sizes.get(i)
                     for force in (False, True):
                         f = fl.getPathToAttach(ps, force)
-                        if (f is not None and bool(f.exists()) and bool(f.isFile())
-                                and int(f.length()) > 0):
+                        if self._fp_file_ok(f):
                             return str(f.getAbsolutePath())
         except Exception:
             pass
         try:
             from org.telegram.messenger import FileLoader
             f = FileLoader.getInstance(acc).getPathToMessage(_field(mo, 'messageOwner'))
-            if (f is not None and bool(f.exists()) and bool(f.isFile())
-                    and int(f.length()) > 0):
+            if self._fp_file_ok(f):
                 return str(f.getAbsolutePath())
         except Exception:
             pass
         return None
+
+    def _fp_file_ok(self, f):
+        # 本地文件存在、是普通文件且非空
+        try:
+            return (f is not None and bool(f.exists()) and bool(f.isFile())
+                    and int(f.length()) > 0)
+        except Exception:
+            return False
 
     def on_plugin_load(self):
         self._unloaded = False
@@ -6355,49 +6352,15 @@ class ScrollToMediaPlugin(BasePlugin):
     def _jf_summary_undo(self, batch, text):
         # 用官方 UndoView 显示自定义文字；撤销按钮触发整批回滚
         try:
-            if getattr(self, '_unloaded', False) or not _FP_FOLD_BASE_OK:
-                return False
-            from client_utils import get_last_fragment
-            frag = get_last_fragment()
-            if frag is None:
-                return False
-            try:
-                if frag.isFinishing() or frag.getParentActivity() is None:
-                    return False
-            except Exception:
-                return False
-            root = frag.getFragmentView()
-            if root is None or not root.isAttachedToWindow():
-                return False
-            get_view = getattr(frag, 'getUndoView', None)
-            if get_view is None:
-                return False
-            # 官方 getUndoView() 无参；先无参，失败再兼容旧版带参签名
-            view = None
-            try:
-                view = get_view()
-            except Exception:
-                pass
-            if view is None:
-                try:
-                    view = get_view(True)
-                except Exception:
-                    view = None
+            view = self._fp_undo_view()
             if view is None:
                 return False
-            shown = False
             from java.lang import String as JString
             from java import jint, jlong
-            try:
-                # 官方 UndoView ACTION_TEXT_INFO(18)：纯文字汇总（官方 API
-                # 不支持自定义按钮回调，undoButton 点击仅内部 hide）
-                view.showWithAction(jlong(0), jint(18), JString(text),
-                                    None, None, None)
-                shown = True
-            except Exception:
-                return False
-            if not shown:
-                return False
+            # 官方 UndoView ACTION_TEXT_INFO(18)：纯文字汇总（官方 API
+            # 不支持自定义按钮回调，undoButton 点击仅内部 hide）
+            view.showWithAction(jlong(0), jint(18), JString(text),
+                                None, None, None)
             return True
         except Exception:
             self._jf_err('summaryundo')
@@ -6836,12 +6799,25 @@ class ScrollToMediaPlugin(BasePlugin):
     def _jf_put(self, obj, name, val):
         return _set_field(obj, name, val)
 
+    def _jf_new_filter(self, fid, name, always_show):
+        # 构造一个本地伪文件夹（归档/所有聊天），不入远端
+        from java.util import ArrayList as JArrayList
+        from org.telegram.messenger.support import LongSparseIntArray
+        f = jclass('org.telegram.messenger.MessagesController$DialogFilter')()
+        self._jf_put(f, 'id', fid)
+        self._jf_put(f, 'name', name)
+        self._jf_put(f, 'flags', 0)
+        self._jf_put(f, 'color', 0)
+        self._jf_put(f, 'emoticon', '')
+        self._jf_put(f, 'alwaysShow', always_show)
+        self._jf_put(f, 'neverShow', JArrayList())
+        self._jf_put(f, 'pinnedDialogs', LongSparseIntArray())
+        return f
+
     def _jf_arch_row(self, sheet):
         if not self._jf_archive_on():
             return
         try:
-            from java.util import ArrayList as JArrayList
-            from org.telegram.messenger.support import LongSparseIntArray
             lst = self._jf_get(sheet, 'dialogFilters')
             if lst is None:
                 return
@@ -6859,15 +6835,7 @@ class ScrollToMediaPlugin(BasePlugin):
                         return
                 except Exception:
                     continue
-            f = jclass('org.telegram.messenger.MessagesController$DialogFilter')()
-            self._jf_put(f, 'id', 1)
-            self._jf_put(f, 'name', '归档')
-            self._jf_put(f, 'flags', 0)
-            self._jf_put(f, 'color', 0)
-            self._jf_put(f, 'emoticon', '')
-            self._jf_put(f, 'alwaysShow', self._jf_arch_seeded(sheet))
-            self._jf_put(f, 'neverShow', JArrayList())
-            self._jf_put(f, 'pinnedDialogs', LongSparseIntArray())
+            f = self._jf_new_filter(1, '归档', self._jf_arch_seeded(sheet))
             lst.add(0, f)
             self._jf_arch_filt = f
             ad = self._jf_get(sheet, 'adapter')
@@ -6883,7 +6851,6 @@ class ScrollToMediaPlugin(BasePlugin):
             return
         try:
             from java.util import ArrayList as JArrayList
-            from org.telegram.messenger.support import LongSparseIntArray
             lst = self._jf_get(sheet, 'dialogFilters')
             if lst is None:
                 return
@@ -6893,15 +6860,7 @@ class ScrollToMediaPlugin(BasePlugin):
                         return
                 except Exception:
                     continue
-            f = jclass('org.telegram.messenger.MessagesController$DialogFilter')()
-            self._jf_put(f, 'id', JF_ALL_ID)
-            self._jf_put(f, 'name', '所有聊天（不归类）')
-            self._jf_put(f, 'flags', 0)
-            self._jf_put(f, 'color', 0)
-            self._jf_put(f, 'emoticon', '')
-            self._jf_put(f, 'alwaysShow', JArrayList())
-            self._jf_put(f, 'neverShow', JArrayList())
-            self._jf_put(f, 'pinnedDialogs', LongSparseIntArray())
+            f = self._jf_new_filter(JF_ALL_ID, '所有聊天（不归类）', JArrayList())
             # 排列：归档 idx0、所有聊天 idx1、其后是真实文件夹
             pos = 0
             try:
@@ -7543,6 +7502,18 @@ class ScrollToMediaPlugin(BasePlugin):
             except Exception:
                 continue
         return None
+
+    def _jf_folder_of(self, did, account, dflt=-1):
+        # 读取会话当前所属文件夹 id；查不到返回 dflt
+        try:
+            from java import jlong
+            from org.telegram.messenger import MessagesController
+            d = MessagesController.getInstance(account).getDialog(jlong(did))
+            if d is not None:
+                return int(_field(d, 'folder_id'))
+        except Exception:
+            pass
+        return dflt
 
     def _jf_mask(self):
         cache = getattr(self, '_jf_mask_cache', None)
@@ -8331,13 +8302,7 @@ class ScrollToMediaPlugin(BasePlugin):
             r = MessagesController.getInstance(account).addDialogToFolder(
                 jlong(did), jint(fid), jint(-1), jlong(account))
             self._jf_arch_sync(did, on)
-            got = -1
-            try:
-                d = MessagesController.getInstance(account).getDialog(jlong(did))
-                if d is not None:
-                    got = int(_field(d, 'folder_id'))
-            except Exception:
-                pass
+            got = self._jf_folder_of(did, account)
             self.log('[JF] arch%d did=%d r=%s fid=%d' % (fid, did, str(r), got))
             self._jf_post(lambda: self._jf_arch_recheck(did, account, fid, batch, archive), None, 4000)
         except Exception:
@@ -8347,15 +8312,7 @@ class ScrollToMediaPlugin(BasePlugin):
 
     def _jf_arch_recheck(self, did, account, fid, batch=None, archive=None):
         try:
-            from java import jlong
-            from org.telegram.messenger import MessagesController
-            got = -1
-            try:
-                d = MessagesController.getInstance(account).getDialog(jlong(did))
-                if d is not None:
-                    got = int(_field(d, 'folder_id'))
-            except Exception:
-                pass
+            got = self._jf_folder_of(did, account)
             if got != fid:
                 self.log('[JF] archfail did=%d want=%d got=%d (server rejected, likely FLOOD_WAIT)' % (did, fid, got))
                 if batch is not None:
