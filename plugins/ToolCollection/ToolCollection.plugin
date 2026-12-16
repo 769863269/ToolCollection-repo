@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.8.9'
+__version__ = '2.9.0'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -4010,8 +4010,47 @@ class ScrollToMediaPlugin(BasePlugin):
                     return False
             except Exception:
                 pass
+            self._fp_bulletin_center(b)
             self._fp_bulletin = b
             b.show(jboolean(True))
+            return True
+        except Exception:
+            return False
+
+    def _fp_bulletin_center(self, b):
+        # 官方 createSimpleBulletin 的文本默认靠左（隐藏图标后左边距 10dp），
+        # 这里把标题行改成整宽居中、左右对称边距，并去掉空副标题占位。
+        try:
+            from android.widget import LinearLayout
+            from org.telegram.messenger import AndroidUtilities
+            dp = AndroidUtilities.dp
+            layout = b.getLayout()
+            if layout is None:
+                return False
+            title = _field(layout, 'titleTextView')
+            subtitle = _field(layout, 'subtitleTextView')
+            box = _field(layout, 'linearLayout')
+            if subtitle is not None:
+                try:
+                    subtitle.setVisibility(8)
+                except Exception:
+                    pass
+            if title is not None:
+                try:
+                    title.setLayoutParams(LinearLayout.LayoutParams(-1, -2))
+                    title.setGravity(17)
+                except Exception:
+                    pass
+            if box is not None:
+                try:
+                    lp = box.getLayoutParams()
+                    lp.width = -1
+                    lp.height = -2
+                    _set_field(lp, 'gravity', 17)
+                    lp.setMargins(dp(16), 0, dp(16), 0)
+                    box.setLayoutParams(lp)
+                except Exception:
+                    pass
             return True
         except Exception:
             return False
