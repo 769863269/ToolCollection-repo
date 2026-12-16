@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.8.5'
+__version__ = '2.8.6'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -4013,6 +4013,16 @@ class ScrollToMediaPlugin(BasePlugin):
             view.showWithActionStrings(txt, '', click)
             return True
         except Exception:
+            pass
+        try:
+            # 官方 UndoView 通路：ACTION_TEXT_INFO(18)，纯文字无按钮，
+            # 时长 max(4000, min(len/50*1600, 10000))ms
+            from java.lang import String as JString
+            from java import jint, jlong
+            view.showWithAction(jlong(0), jint(18), JString(txt),
+                                None, None, None)
+            return True
+        except Exception:
             return False
 
     def _fp_undo_noop(self):
@@ -6387,93 +6397,23 @@ class ScrollToMediaPlugin(BasePlugin):
                 view = get_view()
             if view is None:
                 return False
-            texts = [text, '撤销']
             shown = False
+            from java.lang import String as JString
+            from java import jint, jlong
             try:
-                from java.util import ArrayList as JArrayList
-                from java.lang import String as JString
-                arr = JArrayList()
-                arr.add(JString(text))
-                arr.add(JString('撤销'))
-                view.showWithActionStrings(arr, self._jf_undo_click(batch))
+                # 官方 UndoView ACTION_TEXT_INFO(18)：纯文字汇总（官方 API
+                # 不支持自定义按钮回调，undoButton 点击仅内部 hide）
+                view.showWithAction(jlong(0), jint(18), JString(text),
+                                    None, None, None)
                 shown = True
             except Exception:
-                try:
-                    # 老版本签名: showWithActionStrings(List<String>, undoAction) 不存在,
-                    # 试 CharSequence 变参 / 两个 String + Runnable 兜底
-                    view.showWithActionStrings(text, '撤销', self._jf_undo_click(batch))
-                    shown = True
-                except Exception:
-                    return False
+                return False
             if not shown:
                 return False
-            self._jf_summary_batch = batch
-            self._jf_summary_text = text
-            self._jf_summary_deadline = time.monotonic() + 15.0
-            self._jf_summary_view = view
-            self._jf_post(lambda: self._jf_summary_poll(batch), None, 500)
             return True
         except Exception:
             self._jf_err('summaryundo')
             return False
-
-    def _jf_undo_click(self, batch):
-        # UndoView 的撤销按钮回调：执行整批回滚
-        class _UndoClick(_FP_CLICK_BASE):
-            def __init__(self, plugin, b):
-                super().__init__()
-                self.plugin = plugin
-                self.batch = b
-
-            def onClick(self, v):
-                try:
-                    self.plugin._jf_batch_undo(self.batch)
-                except Exception:
-                    self.plugin._jf_err('undoclick')
-        return _UndoClick(self, batch)
-
-    def _jf_summary_poll(self, batch):
-        try:
-            view = getattr(self, '_jf_summary_view', None)
-            shown = False
-            if view is not None:
-                try:
-                    shown = bool(_field(view, 'isShown'))
-                except Exception:
-                    shown = False
-            if shown and time.monotonic() < getattr(self, '_jf_summary_deadline', 0.0):
-                self._jf_post(lambda: self._jf_summary_poll(batch), None, 500)
-                return
-            self._jf_summary_view = None
-        except Exception:
-            self._jf_err('summarypoll')
-
-    def _jf_batch_undo(self, batch):
-        # 整批回滚：撤销本次批次所有已执行的操作
-        try:
-            items = batch.get('items') or []
-            account = int(batch['account'])
-            batch['undo_done'] = True
-            n = 0
-            for did, fid, filt, want in items:
-                try:
-                    if fid == JF_ALL_ID:
-                        continue
-                    elif fid == 1:
-                        self._jf_archive_did(int(did), account, not bool(want))
-                    elif want:
-                        self._jf_unpick(int(did), filt, account, None)
-                    else:
-                        if not self._jf_limit(None, filt, [int(did)]):
-                            continue
-                        self._jf_apply(int(did), filt, account, None)
-                    n += 1
-                except Exception:
-                    continue
-            self.log('[JF] batch undo n=%d' % n)
-            self._fp_toast('已撤销 %d 项操作' % n)
-        except Exception:
-            self._jf_err('batchundo')
 
     def _jf_notice_next(self):
         if getattr(self, '_unloaded', False) or getattr(self, '_jf_notice_running', False):
