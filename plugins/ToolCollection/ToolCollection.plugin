@@ -2,7 +2,7 @@ __id__ = 'ToolCollection'
 __name__ = '实用功能'
 __description__ = '好用的功能都会放进来'
 __author__ = '@Norden9527'
-__version__ = '2.8.6'
+__version__ = '2.8.7'
 __jf_limit_force__ = -1
 __icon__ = 'PhoebeX/2'
 __app_version__ = '>=12.5.1'
@@ -3990,30 +3990,20 @@ class ScrollToMediaPlugin(BasePlugin):
         get_view = getattr(frag, 'getUndoView', None)
         if get_view is None:
             return False
+        # 官方 ChatActivity/DialogsActivity 的 getUndoView() 是无参方法，
+        # 传参调用会抛 TypeError；先无参取，失败再兼容旧版带参签名。
+        view = None
         try:
-            view = get_view(True)
-            if view is None:
-                view = get_view()
+            view = get_view()
         except Exception:
-            view = None
+            pass
+        if view is None:
+            try:
+                view = get_view(True)
+            except Exception:
+                view = None
         if view is None:
             return False
-        click = self._fp_undo_noop()
-        try:
-            from java.util import ArrayList as JArrayList
-            from java.lang import String as JString
-            arr = JArrayList()
-            arr.add(JString(txt))
-            arr.add(JString(''))
-            view.showWithActionStrings(arr, click)
-            return True
-        except Exception:
-            pass
-        try:
-            view.showWithActionStrings(txt, '', click)
-            return True
-        except Exception:
-            pass
         try:
             # 官方 UndoView 通路：ACTION_TEXT_INFO(18)，纯文字无按钮，
             # 时长 max(4000, min(len/50*1600, 10000))ms
@@ -4024,16 +4014,6 @@ class ScrollToMediaPlugin(BasePlugin):
             return True
         except Exception:
             return False
-
-    def _fp_undo_noop(self):
-        # UndoView 空点击回调：点击文字区不执行任何操作
-        class _NoopClick(_FP_CLICK_BASE):
-            def __init__(self):
-                super().__init__()
-
-            def onClick(self, v):
-                pass
-        return _NoopClick()
 
     def _fp_theme(self, keyname, dflt):
         try:
@@ -6392,9 +6372,17 @@ class ScrollToMediaPlugin(BasePlugin):
             get_view = getattr(frag, 'getUndoView', None)
             if get_view is None:
                 return False
-            view = get_view(True)
-            if view is None:
+            # 官方 getUndoView() 无参；先无参，失败再兼容旧版带参签名
+            view = None
+            try:
                 view = get_view()
+            except Exception:
+                pass
+            if view is None:
+                try:
+                    view = get_view(True)
+                except Exception:
+                    view = None
             if view is None:
                 return False
             shown = False
